@@ -1,0 +1,599 @@
+pub mod custom;
+pub mod macro_layer;
+pub mod meso;
+pub mod micro;
+
+use crate::cache::{hash_str, AnalysisCache, CachedFileAnalysis, CachedFunctionCloneInfo};
+use crate::config::MmmConfig;
+use crate::git::{collect_git_history, DiffScope};
+use crate::model::{
+    ContextLine, Finding, FunctionMetrics, Layer, LayerScores, Location, Severity, Summary,
+};
+use crate::uast::{parse_file, SourceLang};
+use globset::{Glob, GlobSet, GlobSetBuilder};
+use ignore::WalkBuilder;
+use rayon::prelude::*;
+use serde_json::json;
+use std::collections::{BTreeMap, HashMap, HashSet};
+use std::fs;
+use std::path::{Path, PathBuf};
+use std::sync::atomic::{AtomicUsize, Ordering};
+
+#[derive(Debug, Clone)]
+pub struct AnalysisOptions {
+    pub config: MmmConfig,
+    pub use_git_history: bool,
+    pub diff_scope: Option<DiffScope>,
+    pub context_lines: usize,
+    pub filter_file: Option<String>,
+    pub filter_symbol: Option<String>,
+    pub filter_layer: Option<Layer>,
+    pub cache_path: Option<PathBuf>,
+    pub top_cognitive: Option<usize>,
+    pub top_cyclomatic: Option<usize>,
+}
+
+pub struct AnalysisResult {
+    pub summary: Summary,
+    pub all_findings: Vec<Finding>,
+    pub filtered_findings: Vec<Finding>,
+    pub top_functions: Vec<FunctionMetrics>,
+    pub max_cognitive_observed: usize,
+    pub max_cyclomatic_observed: usize,
+}
+
+struct DiscoveredFile {
+    rel_path: String,
+    abs_path: String,
+    lang: SourceLang,
+    source: String,
+    content_hash: u64,
+}
+
+pub fn run_analysis(target: &Path, opts: &AnalysisOptions) -> Result<AnalysisResult, String> {
+    let canonical = fs::canonicalize(target)
+        .map_err(|e| format!("failed to access target '{}': {e}", target.display()))?;
+
+    let allowed_langs = resolve_allowed_languages(&opts.config)?;
+    let exclude_globs = build_exclude_globs(&opts.config.exclude)?;
+
+    let mut discovered = Vec::new();
+    let mut file_sources: HashMap<String, String> = HashMap::new();
+
+    if canonical.is_file() {
+        if let Some(lang) = SourceLang::from_path(&canonical) {
+            if allowed_langs.contains(&lang) {
+                let source = fs::read_to_string(&canonical)
+                    .map_err(|e| format!("failed to read {}: {e}", canonical.display()))?;
+                let rel = canonical
+                    .file_name()
+                    .and_then(|s| s.to_str())
+                    .unwrap_or("file")
+                    .to_string();
+                let ch = hash_str(&source);
+                file_sources.insert(rel.clone(), source.clone());
+                discovered.push(DiscoveredFile {
+                    rel_path: rel,
+                    abs_path: canonical.to_string_lossy().to_string(),
+                    lang,
+                    source,
+                    content_hash: ch,
+                });
+            }
+        }
+    } else {
+        let walker = WalkBuilder::new(&canonical)
+            .hidden(true)
+            .git_ignore(true)
+            .git_exclude(true)
+            .filter_entry(|entry| {
+                let name = entry.file_name().to_str().unwrap_or("");
+                !matches!(
+                    name,
+                    "node_modules"
+                        | "target"
+                        | ".git"
+                        | "dist"
+                        | "build"
+                        | "__pycache__"
+                        | ".venv"
+                        | ".mmm"
+                        | "vendor"
+                        | ".bundle"
+                )
+            })
+            .build();
+
+        for dent in walker.flatten() {
+            let path = dent.path();
+            if !path.is_file() {
+                continue;
+            }
+            let Some(lang) = SourceLang::from_path(path) else {
+                continue;
+            };
+            if !allowed_langs.contains(&lang) {
+                continue;
+            }
+            let rel = path
+                .strip_prefix(&canonical)
+                .unwrap_or(path)
+                .to_string_lossy()
+                .replace('\\', "/");
+            if !opts.config.include_tests && is_default_excluded_non_prod(&rel) {
+                continue;
+            }
+            if exclude_globs.is_match(&rel) {
+                continue;
+            }
+            let Ok(source) = fs::read_to_string(path) else {
+                continue;
+            };
+            let ch = hash_str(&source);
+            file_sources.insert(rel.clone(), source.clone());
+            discovered.push(DiscoveredFile {
+                rel_path: rel,
+                abs_path: path.to_string_lossy().to_string(),
+                lang,
+                source,
+                content_hash: ch,
+            });
+        }
+    }
+
+    discovered.sort_by(|a, b| a.rel_path.cmp(&b.rel_path));
+
+    let config_hash = hash_str(
+        &serde_json::to_string(&(&opts.config.thresholds, &opts.config.custom_rules))
+            .unwrap_or_default(),
+    );
+
+    let prev_cache = opts
+        .cache_path
+        .as_deref()
+        .map(AnalysisCache::load)
+        .unwrap_or_default();
+    let cache_hits_counter = AtomicUsize::new(0);
+
+    // Parallel per-file parsing & Micro/Meso/Custom analysis via Rayon (cccc / ast-grep architecture)
+    let analyze_one = |df: &DiscoveredFile| -> Option<CachedFileAnalysis> {
+        if opts.cache_path.is_some() {
+            if let Some(entry) = prev_cache.entries.get(&df.rel_path) {
+                if entry.content_hash == df.content_hash && entry.config_hash == config_hash {
+                    cache_hits_counter.fetch_add(1, Ordering::Relaxed);
+                    return Some(entry.clone());
+                }
+            }
+        }
+
+        let uf = parse_file(
+            df.rel_path.clone(),
+            df.abs_path.clone(),
+            df.lang,
+            df.source.clone(),
+        )
+        .ok()?;
+
+        let mut per_file_findings = Vec::new();
+        if uf.has_syntax_error {
+            let first_err = uf.error_lines.first().copied().unwrap_or(1);
+            let mut metrics = BTreeMap::new();
+            metrics.insert("error_lines".into(), json!(uf.error_lines));
+            per_file_findings.push(Finding {
+                id: format!("syntax-{}", uf.rel_path),
+                rule_id: "parse-error".into(),
+                layer: Layer::Syntax,
+                severity: Severity::Critical,
+                impact_score: Severity::Critical.weight() + 5.0,
+                message: format!(
+                    "Parser ({}) detected syntax errors in '{}' (lines {:?}); refusing to score as clean code.",
+                    if uf.lang == SourceLang::Ruby { "ruby-prism" } else { "tree-sitter" },
+                    uf.rel_path,
+                    uf.error_lines
+                ),
+                fix_hint: format!(
+                    "Fix syntax error around line {} in '{}' and re-run mmm check.",
+                    first_err, uf.rel_path
+                ),
+                location: Location {
+                    file: uf.rel_path.clone(),
+                    start_line: first_err,
+                    end_line: first_err,
+                    symbol: None,
+                },
+                related_locations: Vec::new(),
+                metrics,
+                context: Vec::new(),
+                in_diff: false,
+            });
+        }
+
+        let (micro_findings, function_metrics) =
+            micro::analyze_file_micro(&uf, &opts.config.thresholds);
+        per_file_findings.extend(micro_findings);
+        per_file_findings.extend(meso::analyze_file_meso(&uf, &opts.config.thresholds));
+        per_file_findings.extend(custom::analyze_file_custom_rules(
+            &uf,
+            &opts.config.custom_rules,
+        ));
+
+        let clone_candidates: Vec<CachedFunctionCloneInfo> = uf
+            .functions
+            .iter()
+            .map(|f| CachedFunctionCloneInfo {
+                name: f.name.clone(),
+                start_line: f.span.start_line,
+                end_line: f.span.end_line,
+                effective_lines: f.effective_lines,
+                ast_node_count: f.ast_node_count,
+                has_control_flow: f.has_control_flow,
+                normalized_hash: f.normalized_hash,
+                shingles: macro_layer::build_shingles_vec(&f.body_fingerprint_tokens),
+            })
+            .collect();
+
+        Some(CachedFileAnalysis {
+            content_hash: df.content_hash,
+            config_hash,
+            rel_path: uf.rel_path,
+            lang: uf.lang,
+            line_count: uf.line_count,
+            has_syntax_error: uf.has_syntax_error,
+            error_lines: uf.error_lines,
+            imports: uf.imports,
+            suppressions: uf.suppressions,
+            functions_count: uf.functions.len(),
+            first_function_name: uf.functions.first().map(|f| f.name.clone()),
+            clone_candidates,
+            function_metrics,
+            per_file_findings,
+        })
+    };
+
+    let mut analyzed_files: Vec<CachedFileAnalysis> = if opts.config.jobs > 0 {
+        let pool = rayon::ThreadPoolBuilder::new()
+            .num_threads(opts.config.jobs)
+            .build()
+            .map_err(|e| format!("failed to build thread pool: {e}"))?;
+        pool.install(|| discovered.par_iter().filter_map(analyze_one).collect())
+    } else {
+        discovered.par_iter().filter_map(analyze_one).collect()
+    };
+
+    analyzed_files.sort_by(|a, b| a.rel_path.cmp(&b.rel_path));
+
+    // Persist updated cache when enabled
+    if let Some(cp) = &opts.cache_path {
+        let mut new_cache = AnalysisCache::default();
+        for f in &analyzed_files {
+            new_cache.entries.insert(f.rel_path.clone(), f.clone());
+        }
+        let _ = new_cache.save(cp);
+    }
+
+    let mut raw_findings = Vec::new();
+    let mut all_fn_metrics: Vec<FunctionMetrics> = Vec::new();
+    let mut parse_errors = 0usize;
+    let mut total_functions = 0usize;
+    let mut supp_by_file: HashMap<&str, &[crate::uast::Suppression]> = HashMap::new();
+
+    for af in &analyzed_files {
+        total_functions += af.functions_count;
+        if af.has_syntax_error {
+            parse_errors += 1;
+        }
+        supp_by_file.insert(af.rel_path.as_str(), af.suppressions.as_slice());
+        all_fn_metrics.extend(af.function_metrics.clone());
+        raw_findings.extend(af.per_file_findings.clone());
+    }
+
+    // Macro layer (cross-file clones, Zeitwerk/import dependencies, Git co-change/churn)
+    let git_signals = if opts.use_git_history && canonical.is_dir() {
+        collect_git_history(&canonical, 250)
+    } else {
+        None
+    };
+    raw_findings.extend(macro_layer::analyze_macro(
+        &analyzed_files,
+        &opts.config.thresholds,
+        &opts.config.isolated_boundaries,
+        git_signals.as_ref(),
+    ));
+
+    // Apply ast-grep-style inline suppressions (`mmm-ignore`) and `[rules]` severity overrides
+    let mut suppressed_findings = 0usize;
+    let mut all_findings = Vec::with_capacity(raw_findings.len());
+    for mut f in raw_findings {
+        // Never suppress syntax parse errors
+        if f.layer != Layer::Syntax {
+            if let Some(supps) = supp_by_file.get(f.location.file.as_str()) {
+                if supps
+                    .iter()
+                    .any(|s| s.matches(f.location.start_line, &f.rule_id))
+                {
+                    suppressed_findings += 1;
+                    continue;
+                }
+            }
+            let Some(eff_sev) = opts.config.resolve_rule_severity(&f.rule_id, f.severity) else {
+                suppressed_findings += 1;
+                continue;
+            };
+            if eff_sev != f.severity {
+                f.impact_score = (f.impact_score - f.severity.weight() + eff_sev.weight()).max(0.5);
+                f.severity = eff_sev;
+            }
+        }
+        all_findings.push(f);
+    }
+
+    // Mark diff membership
+    if let Some(diff) = &opts.diff_scope {
+        for f in &mut all_findings {
+            let main_hit = diff.contains_span(&f.location.file, f.location.start_line, f.location.end_line)
+                || (f.layer == Layer::Macro && diff.touches_file(&f.location.file));
+            let rel_hit = f
+                .related_locations
+                .iter()
+                .any(|rl| diff.touches_file(&rl.file));
+            f.in_diff = main_hit || rel_hit;
+        }
+    }
+
+    all_findings.sort_by(|a, b| {
+        b.in_diff
+            .cmp(&a.in_diff)
+            .then_with(|| b.severity.rank().cmp(&a.severity.rank()))
+            .then_with(|| {
+                b.impact_score
+                    .partial_cmp(&a.impact_score)
+                    .unwrap_or(std::cmp::Ordering::Equal)
+            })
+            .then_with(|| a.location.file.cmp(&b.location.file))
+            .then_with(|| a.location.start_line.cmp(&b.location.start_line))
+    });
+
+    if opts.context_lines > 0 {
+        for f in &mut all_findings {
+            if let Some(src) = file_sources.get(&f.location.file) {
+                f.context = slice_context(src, f.location.start_line, f.location.end_line, opts.context_lines);
+            }
+        }
+    }
+
+    let scores = compute_scores(&all_findings, analyzed_files.len().max(1), opts.diff_scope.is_some());
+
+    let filtered_findings: Vec<Finding> = all_findings
+        .iter()
+        .filter(|f| {
+            if opts.diff_scope.is_some() && !f.in_diff {
+                return false;
+            }
+            if let Some(layer) = opts.filter_layer {
+                if f.layer != layer {
+                    return false;
+                }
+            }
+            if let Some(file_pat) = &opts.filter_file {
+                let main_match = f.location.file.contains(file_pat.as_str());
+                let rel_match = f
+                    .related_locations
+                    .iter()
+                    .any(|r| r.file.contains(file_pat.as_str()));
+                if !main_match && !rel_match {
+                    return false;
+                }
+            }
+            if let Some(sym_pat) = &opts.filter_symbol {
+                let sym_match = f
+                    .location
+                    .symbol
+                    .as_deref()
+                    .map(|s| s.contains(sym_pat.as_str()))
+                    .unwrap_or(false);
+                if !sym_match {
+                    return false;
+                }
+            }
+            true
+        })
+        .cloned()
+        .collect();
+
+    let max_cognitive_observed = all_fn_metrics.iter().map(|m| m.cognitive).max().unwrap_or(0);
+    let max_cyclomatic_observed = all_fn_metrics.iter().map(|m| m.cyclomatic).max().unwrap_or(0);
+
+    // cccc-style cross-file top function ranking
+    let top_functions = if let Some(n) = opts.top_cognitive {
+        let mut ranked = all_fn_metrics;
+        ranked.sort_by(|a, b| {
+            b.cognitive
+                .cmp(&a.cognitive)
+                .then_with(|| b.cyclomatic.cmp(&a.cyclomatic))
+                .then_with(|| a.file.cmp(&b.file))
+        });
+        ranked.truncate(n);
+        ranked
+    } else if let Some(n) = opts.top_cyclomatic {
+        let mut ranked = all_fn_metrics;
+        ranked.sort_by(|a, b| {
+            b.cyclomatic
+                .cmp(&a.cyclomatic)
+                .then_with(|| b.cognitive.cmp(&a.cognitive))
+                .then_with(|| a.file.cmp(&b.file))
+        });
+        ranked.truncate(n);
+        ranked
+    } else {
+        Vec::new()
+    };
+
+    let mut by_layer: BTreeMap<String, usize> = BTreeMap::new();
+    let mut by_severity: BTreeMap<String, usize> = BTreeMap::new();
+    for f in &filtered_findings {
+        *by_layer.entry(f.layer.as_str().to_string()).or_insert(0) += 1;
+        let sev_key = format!("{:?}", f.severity).to_ascii_lowercase();
+        *by_severity.entry(sev_key).or_insert(0) += 1;
+    }
+
+    let grade = if parse_errors > 0 {
+        "F (SYNTAX_ERROR)".to_string()
+    } else if scores.overall_debt <= 15.0 {
+        "GOLD".to_string()
+    } else if scores.overall_debt <= 35.0 {
+        "GOOD".to_string()
+    } else if scores.overall_debt <= 60.0 {
+        "MIRAGE_RISK".to_string()
+    } else {
+        "HIGH_DEBT".to_string()
+    };
+
+    let status = if parse_errors > 0 {
+        "error"
+    } else if filtered_findings.is_empty() {
+        "clean"
+    } else {
+        "issues_found"
+    }
+    .to_string();
+
+    let summary = Summary {
+        files_analyzed: analyzed_files.len(),
+        functions_analyzed: total_functions,
+        parse_errors,
+        suppressed_findings,
+        cache_hits: cache_hits_counter.load(Ordering::Relaxed),
+        total_findings: filtered_findings.len(),
+        by_layer,
+        by_severity,
+        scores,
+        grade,
+        status,
+    };
+
+    Ok(AnalysisResult {
+        summary,
+        all_findings,
+        filtered_findings,
+        top_functions,
+        max_cognitive_observed,
+        max_cyclomatic_observed,
+    })
+}
+
+fn resolve_allowed_languages(cfg: &MmmConfig) -> Result<HashSet<SourceLang>, String> {
+    let mut set: HashSet<SourceLang> = if cfg.languages.is_empty() {
+        SourceLang::ALL.iter().copied().collect()
+    } else {
+        let mut s = HashSet::new();
+        for name in &cfg.languages {
+            let lang = SourceLang::from_name_or_alias(name).ok_or_else(|| {
+                format!(
+                    "unknown language '{}' (supported: ruby/rb, typescript/ts, tsx, javascript/js, python/py, rust/rs)",
+                    name
+                )
+            })?;
+            s.insert(lang);
+        }
+        s
+    };
+
+    for excl in &cfg.exclude_languages {
+        let lang = SourceLang::from_name_or_alias(excl)
+            .ok_or_else(|| format!("unknown excluded language '{}'", excl))?;
+        set.remove(&lang);
+    }
+
+    Ok(set)
+}
+
+fn build_exclude_globs(patterns: &[String]) -> Result<GlobSet, String> {
+    let mut builder = GlobSetBuilder::new();
+    for pat in patterns {
+        let glob = Glob::new(pat).map_err(|e| format!("invalid --exclude glob '{pat}': {e}"))?;
+        builder.add(glob);
+    }
+    builder
+        .build()
+        .map_err(|e| format!("failed to build exclude globset: {e}"))
+}
+
+fn is_default_excluded_non_prod(rel: &str) -> bool {
+    rel.starts_with("spec/")
+        || rel.starts_with("test/")
+        || rel.starts_with("tests/")
+        || rel.starts_with("db/migrate/")
+        || rel == "db/schema.rb"
+        || rel == "db/seeds.rb"
+        || rel.contains("/spec/")
+        || rel.contains("/__tests__/")
+        || rel.ends_with("_spec.rb")
+        || rel.ends_with("_test.rb")
+        || rel.ends_with(".spec.ts")
+        || rel.ends_with(".test.ts")
+        || rel.ends_with(".spec.tsx")
+        || rel.ends_with(".test.tsx")
+        || rel.ends_with(".spec.js")
+        || rel.ends_with(".test.js")
+}
+
+fn compute_scores(findings: &[Finding], file_count: usize, diff_mode: bool) -> LayerScores {
+    // Sublinear-to-linear balanced scaling (N^0.75) prevents saturation on 1,000+ file monoliths
+    // while keeping sharp sensitivity on small 5-20 file packages.
+    let norm = (file_count as f64).powf(0.75).max(1.0);
+    let mut micro_raw = 0.0;
+    let mut meso_raw = 0.0;
+    let mut macro_raw = 0.0;
+    let mut syntax_raw = 0.0;
+    let mut diff_raw = 0.0;
+
+    for f in findings {
+        match f.layer {
+            Layer::Micro => micro_raw += f.impact_score,
+            Layer::Meso => meso_raw += f.impact_score,
+            Layer::Macro => macro_raw += f.impact_score,
+            Layer::Syntax => syntax_raw += f.impact_score,
+        }
+        if f.in_diff {
+            diff_raw += f.impact_score;
+        }
+    }
+
+    let clamp100 = |v: f64| ((v.min(100.0)) * 10.0).round() / 10.0;
+    let micro = clamp100((micro_raw / norm) * 2.2);
+    let meso = clamp100((meso_raw / norm) * 2.5);
+    let macro_s = clamp100((macro_raw / norm) * 2.8);
+    let overall = clamp100(micro * 0.30 + meso * 0.25 + macro_s * 0.45 + syntax_raw.min(30.0));
+    let verification_tax = if diff_mode {
+        Some(clamp100(diff_raw * 2.2))
+    } else {
+        None
+    };
+
+    LayerScores {
+        micro_cognitive_load: micro,
+        meso_procedural_debt: meso,
+        macro_modular_mirage: macro_s,
+        overall_debt: overall,
+        verification_tax,
+    }
+}
+
+fn slice_context(source: &str, start_line: usize, end_line: usize, radius: usize) -> Vec<ContextLine> {
+    let lines: Vec<&str> = source.lines().collect();
+    if lines.is_empty() {
+        return Vec::new();
+    }
+    let lo = start_line.saturating_sub(radius).max(1);
+    let capped_end = end_line.min(start_line + 11);
+    let hi = (capped_end + radius).min(lines.len());
+    let mut out = Vec::new();
+    for ln in lo..=hi {
+        out.push(ContextLine {
+            line: ln,
+            text: lines[ln - 1].to_string(),
+            highlight: ln >= start_line && ln <= capped_end,
+        });
+    }
+    out
+}

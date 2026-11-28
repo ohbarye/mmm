@@ -1,0 +1,800 @@
+use crate::cache::CachedFileAnalysis;
+use crate::config::ThresholdConfig;
+use crate::git::GitHistorySignals;
+use crate::model::{Finding, Layer, Location, Severity};
+use crate::uast::SourceLang;
+use globset::{Glob, GlobMatcher};
+use serde_json::json;
+use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet};
+use std::path::{Component, Path};
+
+pub fn analyze_macro(
+    files: &[CachedFileAnalysis],
+    thresholds: &ThresholdConfig,
+    isolated_boundaries: &[String],
+    git_signals: Option<&GitHistorySignals>,
+) -> Vec<Finding> {
+    let mut findings = Vec::new();
+    let mut seq = 0usize;
+
+    let boundary_matchers: Vec<GlobMatcher> = isolated_boundaries
+        .iter()
+        .filter_map(|p| Glob::new(p).ok().map(|g| g.compile_matcher()))
+        .collect();
+
+    // 1. Cross-file Normalized AST Clone Detection (Union-Find clustered, boundary-aware)
+    detect_cross_file_clones(files, thresholds, &boundary_matchers, &mut seq, &mut findings);
+
+    // 2. Module Dependency Graph: Unstable Dependency, Dependency Cycles, Scattered Micro-Fragments
+    let graph = build_dependency_graph(files);
+    detect_dependency_smells(files, &graph, &mut seq, &mut findings);
+
+    // 3. Git Temporal Coupling (Co-change & Short-Term Churn)
+    if let Some(git) = git_signals {
+        let known_files: HashSet<&str> = files.iter().map(|f| f.rel_path.as_str()).collect();
+        detect_git_coupling(git, &known_files, &mut seq, &mut findings);
+    }
+
+    findings
+}
+
+struct FuncRef<'a> {
+    file: &'a CachedFileAnalysis,
+    name: &'a str,
+    start_line: usize,
+    end_line: usize,
+    effective_lines: usize,
+    ast_node_count: usize,
+    hash: u64,
+    shingles: HashSet<u64>,
+}
+
+pub fn build_shingles_vec(tokens: &[String]) -> Vec<u64> {
+    use std::collections::hash_map::DefaultHasher;
+    use std::hash::{Hash, Hasher};
+
+    let mut set = BTreeSet::new();
+    if tokens.len() < 4 {
+        return Vec::new();
+    }
+    for win in tokens.windows(4) {
+        let mut h = DefaultHasher::new();
+        win.hash(&mut h);
+        set.insert(h.finish());
+    }
+    set.into_iter().collect()
+}
+
+fn jaccard(a: &HashSet<u64>, b: &HashSet<u64>) -> f64 {
+    if a.is_empty() || b.is_empty() {
+        return 0.0;
+    }
+    let inter = a.intersection(b).count() as f64;
+    let union = (a.len() + b.len()) as f64 - inter;
+    if union <= 0.0 { 0.0 } else { inter / union }
+}
+
+fn is_boilerplate_constructor(name: &str, has_control_flow: bool) -> bool {
+    !has_control_flow && matches!(name, "initialize" | "constructor" | "__init__" | "new")
+}
+
+fn uf_find(parent: &mut [usize], mut i: usize) -> usize {
+    while parent[i] != i {
+        parent[i] = parent[parent[i]];
+        i = parent[i];
+    }
+    i
+}
+
+fn uf_union(parent: &mut [usize], a: usize, b: usize) {
+    let ra = uf_find(parent, a);
+    let rb = uf_find(parent, b);
+    if ra != rb {
+        parent[rb] = ra;
+    }
+}
+
+fn boundary_index(path: &str, matchers: &[GlobMatcher]) -> Option<usize> {
+    matchers.iter().position(|m| m.is_match(path))
+}
+
+fn detect_cross_file_clones(
+    files: &[CachedFileAnalysis],
+    thresholds: &ThresholdConfig,
+    boundary_matchers: &[GlobMatcher],
+    seq: &mut usize,
+    findings: &mut Vec<Finding>,
+) {
+    let mut candidates: Vec<FuncRef<'_>> = Vec::new();
+    for file in files {
+        for f in &file.clone_candidates {
+            if is_boilerplate_constructor(&f.name, f.has_control_flow) {
+                continue;
+            }
+            if f.ast_node_count >= thresholds.min_clone_ast_nodes
+                && f.effective_lines >= thresholds.min_clone_lines
+            {
+                candidates.push(FuncRef {
+                    file,
+                    name: &f.name,
+                    start_line: f.start_line,
+                    end_line: f.end_line,
+                    effective_lines: f.effective_lines,
+                    ast_node_count: f.ast_node_count,
+                    hash: f.normalized_hash,
+                    shingles: f.shingles.iter().copied().collect(),
+                });
+            }
+        }
+    }
+
+    if candidates.len() < 2 {
+        return;
+    }
+
+    // Union-Find clustering eliminates O(k^2) pairwise spam when k files share a clone family.
+    let mut parent: Vec<usize> = (0..candidates.len()).collect();
+    let mut best_sim_for_node: Vec<f64> = vec![0.0; candidates.len()];
+    let mut exact_edge_for_node: Vec<bool> = vec![false; candidates.len()];
+
+    for i in 0..candidates.len() {
+        for j in (i + 1)..candidates.len() {
+            let a = &candidates[i];
+            let b = &candidates[j];
+            if a.file.rel_path == b.file.rel_path || a.file.lang != b.file.lang {
+                continue;
+            }
+
+            let (is_exact, similarity) = if a.hash == b.hash {
+                (true, 1.0)
+            } else {
+                let min_nodes = a.ast_node_count.min(b.ast_node_count) as f64;
+                let max_nodes = a.ast_node_count.max(b.ast_node_count) as f64;
+                if min_nodes / max_nodes < 0.72 {
+                    continue;
+                }
+                let sim = jaccard(&a.shingles, &b.shingles);
+                (false, sim)
+            };
+
+            if is_exact || similarity >= 0.85 {
+                uf_union(&mut parent, i, j);
+                if similarity > best_sim_for_node[i] {
+                    best_sim_for_node[i] = similarity;
+                }
+                if similarity > best_sim_for_node[j] {
+                    best_sim_for_node[j] = similarity;
+                }
+                if is_exact {
+                    exact_edge_for_node[i] = true;
+                    exact_edge_for_node[j] = true;
+                }
+            }
+        }
+    }
+
+    let mut clusters: BTreeMap<usize, Vec<usize>> = BTreeMap::new();
+    for idx in 0..candidates.len() {
+        let root = uf_find(&mut parent, idx);
+        clusters.entry(root).or_default().push(idx);
+    }
+
+    for (_root, members) in clusters {
+        // Must span at least 2 distinct files
+        let distinct_files: HashSet<&str> = members
+            .iter()
+            .map(|&i| candidates[i].file.rel_path.as_str())
+            .collect();
+        if distinct_files.len() < 2 {
+            continue;
+        }
+
+        // If isolated_boundaries are configured and every file in the cluster belongs to a distinct
+        // isolated boundary (e.g. `billing/` vs `shipping/`), respect the intentional separation.
+        if !boundary_matchers.is_empty() {
+            let mut per_boundary: HashMap<Option<usize>, usize> = HashMap::new();
+            for &f in &distinct_files {
+                *per_boundary.entry(boundary_index(f, boundary_matchers)).or_insert(0) += 1;
+            }
+            let all_isolated_singletons = per_boundary
+                .iter()
+                .all(|(b_idx, &count)| b_idx.is_some() && count == 1);
+            if all_isolated_singletons {
+                continue;
+            }
+        }
+
+        let primary = &candidates[members[0]];
+        let peers: Vec<&FuncRef<'_>> = members[1..].iter().map(|&i| &candidates[i]).collect();
+        let similarity = members
+            .iter()
+            .map(|&i| best_sim_for_node[i])
+            .fold(0.0_f64, f64::max);
+        let is_exact = members.iter().any(|&i| exact_edge_for_node[i]);
+
+        *seq += 1;
+        let sev = if is_exact || similarity >= 0.92 {
+            Severity::Error
+        } else {
+            Severity::Warning
+        };
+        let mut metrics = BTreeMap::new();
+        metrics.insert("similarity".into(), json!((similarity * 100.0).round() / 100.0));
+        metrics.insert("exact_alpha_clone".into(), json!(is_exact));
+        metrics.insert("cluster_size".into(), json!(members.len()));
+        metrics.insert("distinct_files".into(), json!(distinct_files.len()));
+        metrics.insert("ast_nodes".into(), json!(primary.ast_node_count));
+        metrics.insert("lines".into(), json!(primary.effective_lines));
+
+        let peer_summary = if peers.len() == 1 {
+            format!(
+                "'{}' ({}:{})",
+                peers[0].name, peers[0].file.rel_path, peers[0].start_line
+            )
+        } else {
+            format!(
+                "'{}' ({}:{}) and {} other location(s)",
+                peers[0].name,
+                peers[0].file.rel_path,
+                peers[0].start_line,
+                peers.len() - 1
+            )
+        };
+
+        let related_locations: Vec<Location> = peers
+            .iter()
+            .take(5)
+            .map(|p| Location {
+                file: p.file.rel_path.clone(),
+                start_line: p.start_line,
+                end_line: p.end_line,
+                symbol: Some(p.name.to_string()),
+            })
+            .collect();
+
+        findings.push(Finding {
+            id: format!("macro-clone-{}", *seq),
+            rule_id: "cross-file-duplicate-ast".into(),
+            layer: Layer::Macro,
+            severity: sev,
+            impact_score: sev.weight()
+                + (similarity * 4.0)
+                + ((members.len().saturating_sub(2) as f64) * 1.2).min(6.0),
+            message: format!(
+                "Modular Mirage (clone cluster of {}): '{}' ({}:{}) and {} share {:.0}% normalized AST structure across {} files.",
+                members.len(),
+                primary.name,
+                primary.file.rel_path,
+                primary.start_line,
+                peer_summary,
+                similarity * 100.0,
+                distinct_files.len()
+            ),
+            fix_hint: format!(
+                "Extract the duplicated logic shared across {} files (starting with '{}' and '{}') into a single canonical shared module/concern.",
+                distinct_files.len(),
+                primary.file.rel_path,
+                peers[0].file.rel_path
+            ),
+            location: Location {
+                file: primary.file.rel_path.clone(),
+                start_line: primary.start_line,
+                end_line: primary.end_line,
+                symbol: Some(primary.name.to_string()),
+            },
+            related_locations,
+            metrics,
+            context: Vec::new(),
+            in_diff: false,
+        });
+    }
+}
+
+struct DepGraph {
+    outgoing: BTreeMap<String, BTreeSet<String>>,
+    incoming: BTreeMap<String, BTreeSet<String>>,
+    edge_line: HashMap<(String, String), usize>,
+}
+
+fn build_dependency_graph(files: &[CachedFileAnalysis]) -> DepGraph {
+    let all_paths: HashSet<String> = files.iter().map(|f| f.rel_path.clone()).collect();
+    let stem_index = build_stem_index(files);
+
+    let mut outgoing: BTreeMap<String, BTreeSet<String>> = BTreeMap::new();
+    let mut incoming: BTreeMap<String, BTreeSet<String>> = BTreeMap::new();
+    let mut edge_line: HashMap<(String, String), usize> = HashMap::new();
+
+    for f in files {
+        outgoing.entry(f.rel_path.clone()).or_default();
+        incoming.entry(f.rel_path.clone()).or_default();
+    }
+
+    for f in files {
+        for imp in &f.imports {
+            if let Some(target) = resolve_import(f.lang, &f.rel_path, &imp.raw_specifier, &all_paths, &stem_index) {
+                if target != f.rel_path {
+                    outgoing.entry(f.rel_path.clone()).or_default().insert(target.clone());
+                    incoming.entry(target.clone()).or_default().insert(f.rel_path.clone());
+                    edge_line.entry((f.rel_path.clone(), target)).or_insert(imp.line);
+                }
+            }
+        }
+    }
+
+    DepGraph {
+        outgoing,
+        incoming,
+        edge_line,
+    }
+}
+
+fn build_stem_index(files: &[CachedFileAnalysis]) -> HashMap<String, Vec<String>> {
+    let mut idx: HashMap<String, Vec<String>> = HashMap::new();
+    for f in files {
+        let p = Path::new(&f.rel_path);
+        if let Some(stem) = p.file_stem().and_then(|s| s.to_str()) {
+            idx.entry(stem.to_string()).or_default().push(f.rel_path.clone());
+        }
+    }
+    idx
+}
+
+fn resolve_import(
+    lang: SourceLang,
+    from_rel: &str,
+    spec: &str,
+    all_paths: &HashSet<String>,
+    stem_index: &HashMap<String, Vec<String>>,
+) -> Option<String> {
+    let from_dir = Path::new(from_rel).parent().unwrap_or_else(|| Path::new(""));
+    let exts = ["rb", "ts", "tsx", "js", "jsx", "mts", "mjs", "py", "rs"];
+
+    // Relative import (`./foo`, `../bar`, Ruby `require_relative`)
+    if (spec.starts_with('.') && !spec.starts_with("..")) || spec.starts_with("../") {
+        let cleaned = spec
+            .trim_end_matches(".rb")
+            .trim_end_matches(".js")
+            .trim_end_matches(".ts");
+        let base = normalize_rel_path(&from_dir.join(cleaned));
+        if all_paths.contains(&base) {
+            return Some(base);
+        }
+        for ext in exts {
+            let cand = format!("{base}.{ext}");
+            if all_paths.contains(&cand) {
+                return Some(cand);
+            }
+            let idx_cand = format!("{base}/index.{ext}");
+            if all_paths.contains(&idx_cand) {
+                return Some(idx_cand);
+            }
+        }
+    }
+
+    // Ruby Zeitwerk constant reference (`zeitwerk:billing/invoice/calculator`) or `require "foo/bar"`
+    if lang == SourceLang::Ruby {
+        let is_zeitwerk = spec.starts_with("zeitwerk:");
+        let cleaned = spec
+            .strip_prefix("zeitwerk:")
+            .unwrap_or(spec)
+            .trim_end_matches(".rb");
+
+        // Exact Rails autoload root resolution
+        for cand in [
+            format!("{cleaned}.rb"),
+            format!("lib/{cleaned}.rb"),
+            format!("app/{cleaned}.rb"),
+            format!("app/models/{cleaned}.rb"),
+            format!("app/services/{cleaned}.rb"),
+            format!("app/forms/{cleaned}.rb"),
+            format!("app/jobs/{cleaned}.rb"),
+            format!("app/components/{cleaned}.rb"),
+            format!("app/controllers/{cleaned}.rb"),
+            format!("app/mailers/{cleaned}.rb"),
+            format!("app/helpers/{cleaned}.rb"),
+            format!("app/tasks/{cleaned}.rb"),
+            format!("app/concerns/{cleaned}.rb"),
+            format!("app/models/concerns/{cleaned}.rb"),
+            format!("app/controllers/concerns/{cleaned}.rb"),
+            normalize_rel_path(&from_dir.join(format!("{cleaned}.rb"))),
+        ] {
+            if all_paths.contains(&cand) {
+                return Some(cand);
+            }
+        }
+
+        // For explicit `require` (not implicit Zeitwerk), allow suffix / unique stem fallback
+        if !is_zeitwerk {
+            let suffix = format!("/{cleaned}.rb");
+            if let Some(found) = all_paths.iter().find(|p| p.ends_with(&suffix)) {
+                return Some(found.clone());
+            }
+            if let Some(stem) = Path::new(cleaned).file_name().and_then(|s| s.to_str()) {
+                if let Some(matches) = stem_index.get(stem) {
+                    if matches.len() == 1 {
+                        return Some(matches[0].clone());
+                    }
+                    if let Some(same_dir) = matches
+                        .iter()
+                        .find(|m| Path::new(m).parent() == Some(from_dir))
+                    {
+                        return Some(same_dir.clone());
+                    }
+                }
+            }
+        }
+    }
+
+    // Python dotted import
+    if spec.contains('.') && !spec.contains('/') {
+        let stripped = spec.trim_start_matches('.');
+        let rel_slash = stripped.replace('.', "/");
+        for cand in [
+            format!("{rel_slash}.py"),
+            format!("{rel_slash}/__init__.py"),
+            normalize_rel_path(&from_dir.join(format!("{rel_slash}.py"))),
+        ] {
+            if all_paths.contains(&cand) {
+                return Some(cand);
+            }
+        }
+    }
+
+    // Rust `crate::foo::bar` or `super::foo` or bare `mod foo`
+    if spec.starts_with("crate::") || spec.starts_with("super::") || !spec.contains(['/', '.']) {
+        let token = spec
+            .trim_start_matches("crate::")
+            .trim_start_matches("super::")
+            .split("::")
+            .next()
+            .unwrap_or("")
+            .trim();
+        if let Some(matches) = stem_index.get(token) {
+            if matches.len() == 1 {
+                return Some(matches[0].clone());
+            }
+            if let Some(same_dir) = matches
+                .iter()
+                .find(|m| Path::new(m).parent() == Some(from_dir))
+            {
+                return Some(same_dir.clone());
+            }
+        }
+    }
+
+    None
+}
+
+fn normalize_rel_path(path: &Path) -> String {
+    let mut stack: Vec<String> = Vec::new();
+    for comp in path.components() {
+        match comp {
+            Component::CurDir => {}
+            Component::ParentDir => {
+                stack.pop();
+            }
+            Component::Normal(os) => {
+                if let Some(s) = os.to_str() {
+                    stack.push(s.to_string());
+                }
+            }
+            _ => {}
+        }
+    }
+    stack.join("/")
+}
+
+fn detect_dependency_smells(
+    files: &[CachedFileAnalysis],
+    graph: &DepGraph,
+    seq: &mut usize,
+    findings: &mut Vec<Finding>,
+) {
+    let file_map: HashMap<&str, &CachedFileAnalysis> =
+        files.iter().map(|f| (f.rel_path.as_str(), f)).collect();
+
+    let mut instability: HashMap<&str, (usize, usize, f64)> = HashMap::new();
+    for f in files {
+        let ca = graph.incoming.get(&f.rel_path).map(|s| s.len()).unwrap_or(0);
+        let ce = graph.outgoing.get(&f.rel_path).map(|s| s.len()).unwrap_or(0);
+        let denom = (ca + ce) as f64;
+        let i_val = if denom == 0.0 { 0.5 } else { (ce as f64) / denom };
+        instability.insert(f.rel_path.as_str(), (ca, ce, i_val));
+    }
+
+    // 2a. Dependency Cycles
+    let mut reported_cycles: HashSet<String> = HashSet::new();
+    for (src, targets) in &graph.outgoing {
+        for dst in targets {
+            if let Some(dst_targets) = graph.outgoing.get(dst) {
+                if dst_targets.contains(src) {
+                    let mut pair = [src.clone(), dst.clone()];
+                    pair.sort();
+                    let key = format!("{}<->{}", pair[0], pair[1]);
+                    if reported_cycles.insert(key) {
+                        *seq += 1;
+                        let line = *graph.edge_line.get(&(src.clone(), dst.clone())).unwrap_or(&1);
+                        let mut metrics = BTreeMap::new();
+                        metrics.insert("cycle_length".into(), json!(2));
+                        metrics.insert("cycle_members".into(), json!(pair));
+                        findings.push(Finding {
+                            id: format!("macro-cycle-{}", *seq),
+                            rule_id: "dependency-cycle".into(),
+                            layer: Layer::Macro,
+                            severity: Severity::Error,
+                            impact_score: Severity::Error.weight() + 3.0,
+                            message: format!(
+                                "Modular Mirage: circular dependency between '{}' and '{}'.",
+                                pair[0], pair[1]
+                            ),
+                            fix_hint: format!(
+                                "Break the cycle between '{}' and '{}' by extracting shared types or merging artificially split files.",
+                                pair[0], pair[1]
+                            ),
+                            location: Location {
+                                file: src.clone(),
+                                start_line: line,
+                                end_line: line,
+                                symbol: None,
+                            },
+                            related_locations: vec![Location {
+                                file: dst.clone(),
+                                start_line: *graph.edge_line.get(&(dst.clone(), src.clone())).unwrap_or(&1),
+                                end_line: *graph.edge_line.get(&(dst.clone(), src.clone())).unwrap_or(&1),
+                                symbol: None,
+                            }],
+                            metrics,
+                            context: Vec::new(),
+                            in_diff: false,
+                        });
+                    }
+                }
+            }
+        }
+    }
+
+    // 2b. Unstable Dependency Principle (SDP) Violation
+    for (src, targets) in &graph.outgoing {
+        let (src_ca, src_ce, src_i) = instability[src.as_str()];
+        if src_ca < 2 || src_i > 0.45 {
+            continue;
+        }
+        for dst in targets {
+            let (dst_ca, dst_ce, dst_i) = instability[dst.as_str()];
+            if dst_i - src_i >= 0.35 && dst_ce >= 2 {
+                *seq += 1;
+                let line = *graph.edge_line.get(&(src.clone(), dst.clone())).unwrap_or(&1);
+                let mut metrics = BTreeMap::new();
+                metrics.insert("source_instability".into(), json!((src_i * 100.0).round() / 100.0));
+                metrics.insert("target_instability".into(), json!((dst_i * 100.0).round() / 100.0));
+                metrics.insert("source_fan_in".into(), json!(src_ca));
+                metrics.insert("source_fan_out".into(), json!(src_ce));
+                metrics.insert("target_fan_in".into(), json!(dst_ca));
+                metrics.insert("target_fan_out".into(), json!(dst_ce));
+                findings.push(Finding {
+                    id: format!("macro-sdp-{}", *seq),
+                    rule_id: "unstable-dependency".into(),
+                    layer: Layer::Macro,
+                    severity: Severity::Warning,
+                    impact_score: Severity::Warning.weight() + (dst_i - src_i) * 5.0,
+                    message: format!(
+                        "Modular Mirage (Unstable Dependency): stable module '{}' (I={:.2}, fan-in={}) depends on unstable '{}' (I={:.2}, fan-out={}).",
+                        src, src_i, src_ca, dst, dst_i, dst_ce
+                    ),
+                    fix_hint: format!(
+                        "Invert the dependency from '{}' -> '{}' via an interface/contract or relocate shared logic into '{}'.",
+                        src, dst, src
+                    ),
+                    location: Location {
+                        file: src.clone(),
+                        start_line: line,
+                        end_line: line,
+                        symbol: None,
+                    },
+                    related_locations: vec![Location {
+                        file: dst.clone(),
+                        start_line: 1,
+                        end_line: 1,
+                        symbol: None,
+                    }],
+                    metrics,
+                    context: Vec::new(),
+                    in_diff: false,
+                });
+            }
+        }
+    }
+
+    // 2c. Scattered Functionality / Micro-Fragmentation
+    for f in files {
+        let (ca, ce, _) = instability[f.rel_path.as_str()];
+        let is_micro_file = f.line_count <= 35 && f.functions_count == 1;
+        if !is_micro_file {
+            continue;
+        }
+        let fname = Path::new(&f.rel_path)
+            .file_name()
+            .and_then(|s| s.to_str())
+            .unwrap_or("");
+        if matches!(
+            fname,
+            "index.ts"
+                | "index.js"
+                | "main.ts"
+                | "main.py"
+                | "main.rs"
+                | "main.rb"
+                | "lib.rs"
+                | "mod.rs"
+                | "__init__.py"
+                | "application.rb"
+                | "Rakefile"
+                | "Gemfile"
+        ) {
+            continue;
+        }
+
+        if ca == 1 && ce >= 1 {
+            if let Some(sole_caller) = graph.incoming.get(&f.rel_path).and_then(|s| s.iter().next()) {
+                let same_dir = Path::new(&f.rel_path).parent() == Path::new(sole_caller).parent();
+                if same_dir {
+                    *seq += 1;
+                    let mut metrics = BTreeMap::new();
+                    metrics.insert("lines".into(), json!(f.line_count));
+                    metrics.insert("functions".into(), json!(f.functions_count));
+                    metrics.insert("fan_in".into(), json!(ca));
+                    metrics.insert("fan_out".into(), json!(ce));
+                    metrics.insert("sole_caller".into(), json!(sole_caller));
+                    let caller_lines = file_map.get(sole_caller.as_str()).map(|u| u.line_count).unwrap_or(0);
+                    findings.push(Finding {
+                        id: format!("macro-scatter-{}", *seq),
+                        rule_id: "scattered-functionality".into(),
+                        layer: Layer::Macro,
+                        severity: Severity::Warning,
+                        impact_score: Severity::Warning.weight() + 2.0,
+                        message: format!(
+                            "Modular Mirage (Scattered Fragment): tiny module '{}' ({} lines, 1 function) has only 1 caller '{}' in the same directory while importing {} internal modules.",
+                            f.rel_path, f.line_count, sole_caller, ce
+                        ),
+                        fix_hint: format!(
+                            "Consolidate '{}' into its sole consumer '{}' ({} lines) to eliminate artificial file-hopping.",
+                            f.rel_path, sole_caller, caller_lines
+                        ),
+                        location: Location {
+                            file: f.rel_path.clone(),
+                            start_line: 1,
+                            end_line: f.line_count,
+                            symbol: f.first_function_name.clone(),
+                        },
+                        related_locations: vec![Location {
+                            file: sole_caller.clone(),
+                            start_line: 1,
+                            end_line: 1,
+                            symbol: None,
+                        }],
+                        metrics,
+                        context: Vec::new(),
+                        in_diff: false,
+                    });
+                }
+            }
+        }
+    }
+}
+
+fn is_test_pair(a: &str, b: &str) -> bool {
+    let is_test = |p: &str| {
+        p.starts_with("spec/")
+            || p.starts_with("test/")
+            || p.starts_with("tests/")
+            || p.contains("/spec/")
+            || p.contains("/test/")
+            || p.ends_with("_spec.rb")
+            || p.ends_with("_test.rb")
+            || p.ends_with(".spec.ts")
+            || p.ends_with(".test.ts")
+            || p.ends_with(".spec.js")
+            || p.ends_with(".test.js")
+    };
+    is_test(a) || is_test(b)
+}
+
+fn detect_git_coupling(
+    git: &GitHistorySignals,
+    known_files: &HashSet<&str>,
+    seq: &mut usize,
+    findings: &mut Vec<Finding>,
+) {
+    for pair in &git.co_changes {
+        if !known_files.contains(pair.file_a.as_str()) || !known_files.contains(pair.file_b.as_str()) {
+            continue;
+        }
+        // Implementation + its spec/test changing together is healthy TDD, never Modular Mirage coupling
+        if is_test_pair(&pair.file_a, &pair.file_b) {
+            continue;
+        }
+        *seq += 1;
+        let mut metrics = BTreeMap::new();
+        metrics.insert("co_commits".into(), json!(pair.co_commits));
+        metrics.insert("total_commits_a".into(), json!(pair.total_a));
+        metrics.insert("total_commits_b".into(), json!(pair.total_b));
+        metrics.insert("coupling_ratio".into(), json!((pair.coupling_ratio * 100.0).round() / 100.0));
+        metrics.insert("commits_scanned".into(), json!(git.commits_scanned));
+
+        findings.push(Finding {
+            id: format!("macro-cochange-{}", *seq),
+            rule_id: "git-cochange-coupling".into(),
+            layer: Layer::Macro,
+            severity: Severity::Warning,
+            impact_score: Severity::Warning.weight() + (pair.coupling_ratio * 3.5),
+            message: format!(
+                "Temporal Coupling: '{}' and '{}' changed together in {}/{} commits ({:.0}% co-change).",
+                pair.file_a,
+                pair.file_b,
+                pair.co_commits,
+                pair.total_a.min(pair.total_b),
+                pair.coupling_ratio * 100.0
+            ),
+            fix_hint: format!(
+                "Investigate whether '{}' and '{}' represent one split responsibility; co-locate shared logic or stabilize their boundary.",
+                pair.file_a, pair.file_b
+            ),
+            location: Location {
+                file: pair.file_a.clone(),
+                start_line: 1,
+                end_line: 1,
+                symbol: None,
+            },
+            related_locations: vec![Location {
+                file: pair.file_b.clone(),
+                start_line: 1,
+                end_line: 1,
+                symbol: None,
+            }],
+            metrics,
+            context: Vec::new(),
+            in_diff: false,
+        });
+    }
+
+    if git.commits_scanned >= 5 {
+        for (path, commits) in &git.file_churn_commits {
+            if !known_files.contains(path.as_str()) {
+                continue;
+            }
+            let ratio = (*commits as f64) / (git.commits_scanned as f64);
+            if *commits >= 5 && ratio >= 0.4 {
+                *seq += 1;
+                let mut metrics = BTreeMap::new();
+                metrics.insert("recent_commits".into(), json!(commits));
+                metrics.insert("commits_scanned".into(), json!(git.commits_scanned));
+                metrics.insert("churn_ratio".into(), json!((ratio * 100.0).round() / 100.0));
+                findings.push(Finding {
+                    id: format!("macro-churn-{}", *seq),
+                    rule_id: "git-short-term-churn".into(),
+                    layer: Layer::Macro,
+                    severity: Severity::Info,
+                    impact_score: Severity::Info.weight() + (ratio * 3.0),
+                    message: format!(
+                        "High Short-Term Churn: '{}' was modified in {}/{} recent commits ({:.0}%).",
+                        path, commits, git.commits_scanned, ratio * 100.0
+                    ),
+                    fix_hint: format!(
+                        "Stabilize '{}' by clarifying its responsibilities and adding regression tests before further AI iterations.",
+                        path
+                    ),
+                    location: Location {
+                        file: path.clone(),
+                        start_line: 1,
+                        end_line: 1,
+                        symbol: None,
+                    },
+                    related_locations: Vec::new(),
+                    metrics,
+                    context: Vec::new(),
+                    in_diff: false,
+                });
+            }
+        }
+    }
+}
