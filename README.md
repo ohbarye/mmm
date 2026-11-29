@@ -54,19 +54,29 @@ Traditional complexity tools (like `cccc`) excel at single-function metrics, and
 
 ---
 
-## Build & Install
+## Install
+
+### Prebuilt binaries (GitHub Releases — no Rust or `libclang` required)
+
+Download the archive for your platform (`aarch64-apple-darwin`, `x86_64-unknown-linux-gnu`, `aarch64-unknown-linux-gnu`) from [GitHub Releases](https://github.com/ohbarye/mmm/releases), extract `mmm`, and place it on your `PATH`.
+
+Or via [`mise`](https://mise.jdx.dev/) (once a release tag is published):
+
+```bash
+mise use github:ohbarye/mmm
+```
+
+### From source via Cargo
 
 Requires a Rust toolchain, C99 compiler, and `libclang` (for `ruby-prism`).
 
 ```bash
-cargo build --release
+# Install latest main from GitHub
+cargo install --locked --git https://github.com/ohbarye/mmm
+
+# Or build locally
+cargo build --release --locked
 # binary at ./target/release/mmm
-```
-
-Or install locally:
-
-```bash
-cargo install --path .
 ```
 
 ---

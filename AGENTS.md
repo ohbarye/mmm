@@ -19,15 +19,17 @@ Requires Rust (2024 edition), a C99 compiler, and `libclang` (for `ruby-prism`).
 
 ```bash
 # Run all unit & integration tests (must pass with zero compiler warnings)
-cargo test
+cargo test --locked
 
 # Build optimized release binary (./target/release/mmm)
-cargo build --release
+cargo build --release --locked
 
 # Quick smoke check against bundled sample apps
 cargo run -- check examples/sample_ruby_app --no-git --human --top-cognitive 5
 cargo run -- check examples/sample_ai_repo --no-git --human
 ```
+
+See `docs/HANDOFF.md` for the prioritized roadmap, known Rails heuristics to refine next, and the release procedure (`.github/workflows/ci.yml` and `.github/workflows/release.yml`).
 
 ## Architecture Map
 
