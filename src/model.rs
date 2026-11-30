@@ -117,6 +117,20 @@ pub struct LayerScores {
     pub verification_tax: Option<f64>,
 }
 
+#[derive(Debug, Clone, Default, Serialize, Deserialize)]
+pub struct ComplexityDistribution {
+    pub median: usize,
+    pub p90: usize,
+    pub p95: usize,
+    pub max: usize,
+}
+
+#[derive(Debug, Clone, Default, Serialize, Deserialize)]
+pub struct ComplexitySummary {
+    pub cognitive: ComplexityDistribution,
+    pub cyclomatic: ComplexityDistribution,
+}
+
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct Summary {
     pub files_analyzed: usize,
@@ -127,6 +141,7 @@ pub struct Summary {
     pub total_findings: usize,
     pub by_layer: BTreeMap<String, usize>,
     pub by_severity: BTreeMap<String, usize>,
+    pub complexity: ComplexitySummary,
     pub scores: LayerScores,
     pub grade: String,
     pub status: String,
@@ -243,7 +258,7 @@ pub fn rule_catalog() -> Vec<RuleMeta> {
             id: "parse-error",
             layer: "syntax",
             default_severity: "critical",
-            title: "Syntax error detected by Tree-sitter",
+            title: "Syntax error detected by parser (Ruby Prism / Tree-sitter)",
             evidence: "Broken syntax must never be scored as zero-complexity clean code.",
             default_fix: "Fix syntax errors before running structural refactoring.",
         },
@@ -363,8 +378,8 @@ pub fn rule_catalog() -> Vec<RuleMeta> {
             id: "dependency-cycle",
             layer: "macro",
             default_severity: "error",
-            title: "Modular Mirage: Circular module dependency",
-            evidence: "Cyclic imports indicate entangled responsibilities split artificially across files.",
+            title: "Modular Mirage: Circular module dependency (Rails layer-aware; model<->model downgraded to info)",
+            evidence: "Cross-layer or non-model cyclic imports indicate entangled responsibilities split artificially across files.",
             default_fix: "Break the cycle by extracting shared domain types or merging artificially split files.",
         },
         RuleMeta {

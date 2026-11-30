@@ -572,6 +572,287 @@ end
     assert!(!b_rules.contains(&"cross-file-duplicate-ast"), "boundary clone should be suppressed");
 }
 
+#[test]
+fn real_world_rails_precision_and_percentiles_and_fail_on_gate() {
+    let dir = TempDir::new().unwrap();
+    let root = dir.path();
+    fs::create_dir_all(root.join("app/models/billing/order")).unwrap();
+    fs::create_dir_all(root.join("app/models/tools")).unwrap();
+    fs::create_dir_all(root.join("app/jobs")).unwrap();
+    fs::create_dir_all(root.join("app/controllers/concerns")).unwrap();
+
+    // 1. Condition with assignment/boolean ops inside a Ruby block + explicitly parenthesized 2-op boolean
+    //    must NOT trigger assignment-in-condition or complex-boolean-condition.
+    //    Meanwhile, unparenthesized mixed `&&` and `||` MUST trigger complex-boolean-condition.
+    fs::write(
+        root.join("app/models/auth_check.rb"),
+        r#"class AuthCheck
+  def verify!(item, items, current, nxt)
+    visited = false
+    if check_with_callback(item) { visited = true; item.ready? }
+      return true
+    end
+    if items.empty? || items.any? { |it| it.a.nil? && it.b.nil? }
+      return false
+    end
+    if current == :ok && (nxt == :a || nxt == :b)
+      return true
+    end
+    return false if !current && !nxt
+    visited
+  end
+
+  def ambiguous_logic(a, b, c)
+    return true if a && b || c
+    false
+  end
+end
+"#,
+    )
+    .unwrap();
+
+    // 2. Ruby abstract template methods (same-file subclass, cross-file subclass, conditional guard,
+    //    fallback after early return, custom domain error) must NOT trigger ai-slop-stub,
+    //    whereas a standalone unimplemented stub MUST trigger ai-slop-stub.
+    fs::write(
+        root.join("app/models/abstract_runner.rb"),
+        r#"class AbstractRunner
+  def execute
+    raise NotImplementedError
+  end
+
+  class LocalBase
+    def hook
+      raise NotImplementedError
+    end
+  end
+
+  class LocalConcrete < LocalBase
+    def hook
+      :ok
+    end
+  end
+
+  def safe_guard(env, kind)
+    raise NotImplementedError, "disabled in dev" if env == "dev"
+    return :done if kind == :known
+    raise NotImplementedError
+  end
+
+  def dispatch(handler)
+    if handler.nil?
+      raise CustomNotImplementedError, "Handler not implemented: #{handler}"
+    end
+  end
+end
+"#,
+    )
+    .unwrap();
+
+    fs::write(
+        root.join("app/models/concrete_runner.rb"),
+        r#"class ConcreteRunner < AbstractRunner
+  def execute
+    :ran
+  end
+end
+"#,
+    )
+    .unwrap();
+
+    fs::write(
+        root.join("app/models/unfinished_service.rb"),
+        r#"class UnfinishedService
+  def run_later
+    raise NotImplementedError, "not implemented"
+  end
+end
+"#,
+    )
+    .unwrap();
+
+    // 3. Rails dependency-cycle:
+    //    - Parent <-> child namespace (`billing/order.rb` <-> `billing/order/validator.rb`) => excluded
+    //    - Same-layer `model <-> model` (`billing/order.rb` <-> `billing/payment.rb`) => downgraded to `info`
+    //    - Cross-layer `model <-> job` (`billing/payment.rb` <-> `jobs/sync_payment_job.rb`) => kept at `error`
+    fs::write(
+        root.join("app/models/billing/order.rb"),
+        r#"module Billing
+  class Order < ApplicationRecord
+    def validate_all
+      Billing::Order::Validator.new(self).valid? && Billing::Payment.for_order(self)
+    end
+  end
+end
+"#,
+    )
+    .unwrap();
+
+    fs::write(
+        root.join("app/models/billing/order/validator.rb"),
+        r#"module Billing
+  class Order::Validator
+    def valid?
+      Billing::Order.table_name.present?
+    end
+  end
+end
+"#,
+    )
+    .unwrap();
+
+    fs::write(
+        root.join("app/models/billing/payment.rb"),
+        r#"module Billing
+  class Payment < ApplicationRecord
+    def self.for_order(order)
+      SyncPaymentJob.perform_later(order.id) if order.is_a?(Billing::Order)
+    end
+  end
+end
+"#,
+    )
+    .unwrap();
+
+    fs::write(
+        root.join("app/jobs/sync_payment_job.rb"),
+        r#"class SyncPaymentJob < ApplicationJob
+  def perform(id)
+    Billing::Payment.find(id)
+  end
+end
+"#,
+    )
+    .unwrap();
+
+    // 4. Scattered functionality: ActiveRecord model & polymorphic subclasses are excluded
+    fs::write(
+        root.join("app/models/tools/base_tool.rb"),
+        r#"module Tools
+  class BaseTool
+    def call
+      raise NotImplementedError
+    end
+  end
+end
+"#,
+    )
+    .unwrap();
+
+    fs::write(
+        root.join("app/models/tools/alpha_tool.rb"),
+        r#"module Tools
+  class AlphaTool < BaseTool
+    def call
+      :alpha
+    end
+  end
+end
+"#,
+    )
+    .unwrap();
+
+    fs::write(
+        root.join("app/models/tools/beta_tool.rb"),
+        r#"module Tools
+  class BetaTool < BaseTool
+    def call
+      :beta
+    end
+  end
+end
+"#,
+    )
+    .unwrap();
+
+    fs::write(
+        root.join("app/models/tools/catalog.rb"),
+        r#"module Tools
+  class Catalog
+    def all
+      [AlphaTool.new, BetaTool.new]
+    end
+  end
+end
+"#,
+    )
+    .unwrap();
+
+    let out = run_mmm(&["check", root.to_str().unwrap(), "--no-git", "--lang", "ruby", "--limit", "100"]);
+    assert!(out.status.success(), "stderr: {}", String::from_utf8_lossy(&out.stderr));
+    let v: serde_json::Value = serde_json::from_slice(&out.stdout).unwrap();
+    let findings = v["findings"].as_array().unwrap();
+
+    // Verify percentile complexity rollup exists in summary
+    assert!(v["summary"]["complexity"]["cognitive"]["max"].as_u64().unwrap() >= 1);
+    assert!(v["summary"]["complexity"]["cyclomatic"]["p95"].as_u64().unwrap() >= 1);
+
+    // 1. No assignment-in-condition false positive; complex-boolean-condition ONLY on ambiguous_logic
+    assert!(
+        !findings.iter().any(|f| f["rule_id"] == "assignment-in-condition"),
+        "block assignment should not trigger assignment-in-condition: {findings:?}"
+    );
+    let bool_findings: Vec<&serde_json::Value> = findings
+        .iter()
+        .filter(|f| f["rule_id"] == "complex-boolean-condition")
+        .collect();
+    assert_eq!(bool_findings.len(), 1, "only ambiguous_logic should trigger: {bool_findings:?}");
+    assert_eq!(bool_findings[0]["location"]["symbol"], "ambiguous_logic");
+
+    // 2. Only UnfinishedService triggers ai-slop-stub
+    let stub_findings: Vec<&serde_json::Value> = findings
+        .iter()
+        .filter(|f| f["rule_id"] == "ai-slop-stub")
+        .collect();
+    assert_eq!(stub_findings.len(), 1, "only UnfinishedService should trigger ai-slop-stub: {stub_findings:?}");
+    assert_eq!(stub_findings[0]["location"]["file"], "app/models/unfinished_service.rb");
+
+    // 3. Cycles: no parent/child namespace cycle; model<->model is info; model<->job is error
+    let cycle_findings: Vec<&serde_json::Value> = findings
+        .iter()
+        .filter(|f| f["rule_id"] == "dependency-cycle")
+        .collect();
+    assert!(
+        !cycle_findings.iter().any(|f| {
+            let msg = f["message"].as_str().unwrap_or("");
+            msg.contains("order/validator.rb")
+        }),
+        "parent/child namespace cycle should be excluded: {cycle_findings:?}"
+    );
+    let model_cycle = cycle_findings
+        .iter()
+        .find(|f| f["message"].as_str().unwrap_or("").contains("billing/order.rb"))
+        .expect("expected model<->model cycle");
+    assert_eq!(model_cycle["severity"], "info");
+
+    let cross_cycle = cycle_findings
+        .iter()
+        .find(|f| f["message"].as_str().unwrap_or("").contains("sync_payment_job.rb"))
+        .expect("expected cross-layer job<->model cycle");
+    assert_eq!(cross_cycle["severity"], "error");
+    assert_eq!(cross_cycle["metrics"]["cross_layer"], true);
+
+    // 4. No scattered-functionality false positives on polymorphic tools or ApplicationRecord
+    assert!(
+        !findings.iter().any(|f| f["rule_id"] == "scattered-functionality"),
+        "polymorphic tools / ActiveRecord should not trigger scattered-functionality: {findings:?}"
+    );
+
+    // 5. Verify --fail-on error exits with code 2 and emits MMM_FAIL
+    let gate = run_mmm(&[
+        "check",
+        root.to_str().unwrap(),
+        "--no-git",
+        "--lang",
+        "ruby",
+        "--fail-on",
+        "error",
+    ]);
+    assert_eq!(gate.status.code(), Some(2));
+    let stderr = String::from_utf8_lossy(&gate.stderr);
+    assert!(stderr.contains("MMM_FAIL:") && stderr.contains("severity>=error"), "stderr: {stderr}");
+}
+
 
 
 

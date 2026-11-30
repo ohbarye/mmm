@@ -8,11 +8,119 @@ use serde_json::json;
 use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet};
 use std::path::{Component, Path};
 
+pub struct InheritanceIndex {
+    /// Files that are subclassed by at least one other file, mapped to their subclass files.
+    pub subclasses_of_file: HashMap<String, HashSet<String>>,
+    /// Files that are mixed in (`include`/`extend`/`prepend`) by at least one other file.
+    pub mixin_consumers_of_file: HashMap<String, HashSet<String>>,
+    /// Number of files inheriting from each raw superclass leaf name (e.g. `BaseHandler` -> 5).
+    pub raw_superclass_counts: HashMap<String, usize>,
+    /// Files explicitly mixed in (`include`/`extend`/`prepend`) by a given source file.
+    pub mixins_used_by_file: HashMap<String, HashSet<String>>,
+}
+
+impl InheritanceIndex {
+    pub fn is_inherited_or_mixed_in(&self, rel_path: &str) -> bool {
+        self.subclasses_of_file
+            .get(rel_path)
+            .is_some_and(|s| !s.is_empty())
+            || self
+                .mixin_consumers_of_file
+                .get(rel_path)
+                .is_some_and(|s| !s.is_empty())
+    }
+
+    pub fn is_subclass_of(&self, child_path: &str, parent_path: &str) -> bool {
+        self.subclasses_of_file
+            .get(parent_path)
+            .is_some_and(|subs| subs.contains(child_path))
+    }
+
+    pub fn mixes_in(&self, src_path: &str, mixin_path: &str) -> bool {
+        self.mixins_used_by_file
+            .get(src_path)
+            .is_some_and(|ms| ms.contains(mixin_path))
+    }
+
+    pub fn is_polymorphic_subclass(&self, file: &CachedFileAnalysis) -> bool {
+        if file.superclasses.is_empty() {
+            return false;
+        }
+        // If any superclass resolves to a file with >= 2 subclasses in the repo, this is polymorphic OOP.
+        for (parent, subs) in &self.subclasses_of_file {
+            if subs.contains(&file.rel_path) && subs.len() >= 2 && parent != &file.rel_path {
+                return true;
+            }
+        }
+        // Or if multiple files share the same raw superclass name (e.g. `< BaseHandler`, `< BaseAdapter`).
+        for raw_sup in &file.superclasses {
+            let leaf = raw_sup.trim().rsplit("::").next().unwrap_or(raw_sup).trim();
+            if self.raw_superclass_counts.get(leaf).copied().unwrap_or(0) >= 2 {
+                return true;
+            }
+            if is_polymorphic_base_name(leaf) {
+                return true;
+            }
+        }
+        false
+    }
+}
+
+pub fn build_inheritance_index(files: &[CachedFileAnalysis]) -> InheritanceIndex {
+    let all_paths: HashSet<String> = files.iter().map(|f| f.rel_path.clone()).collect();
+    let stem_index = build_stem_index(files);
+
+    let mut subclasses_of_file: HashMap<String, HashSet<String>> = HashMap::new();
+    let mut mixin_consumers_of_file: HashMap<String, HashSet<String>> = HashMap::new();
+    let mut raw_superclass_counts: HashMap<String, usize> = HashMap::new();
+    let mut mixins_used_by_file: HashMap<String, HashSet<String>> = HashMap::new();
+
+    for f in files {
+        let mut seen_raw_supers: HashSet<&str> = HashSet::new();
+        for raw_sup in &f.superclasses {
+            let leaf = raw_sup.trim().rsplit("::").next().unwrap_or(raw_sup).trim();
+            if !leaf.is_empty() && seen_raw_supers.insert(leaf) {
+                *raw_superclass_counts.entry(leaf.to_string()).or_insert(0) += 1;
+            }
+        }
+        for spec in &f.superclass_imports {
+            if let Some(target) = resolve_import(f.lang, &f.rel_path, spec, &all_paths, &stem_index)
+                && target != f.rel_path {
+                    subclasses_of_file
+                        .entry(target)
+                        .or_default()
+                        .insert(f.rel_path.clone());
+                }
+        }
+        for spec in &f.mixin_imports {
+            if let Some(target) = resolve_import(f.lang, &f.rel_path, spec, &all_paths, &stem_index)
+                && target != f.rel_path {
+                    mixin_consumers_of_file
+                        .entry(target.clone())
+                        .or_default()
+                        .insert(f.rel_path.clone());
+                    mixins_used_by_file
+                        .entry(f.rel_path.clone())
+                        .or_default()
+                        .insert(target);
+                }
+        }
+    }
+
+    InheritanceIndex {
+        subclasses_of_file,
+        mixin_consumers_of_file,
+        raw_superclass_counts,
+        mixins_used_by_file,
+    }
+}
+
 pub fn analyze_macro(
     files: &[CachedFileAnalysis],
     thresholds: &ThresholdConfig,
     isolated_boundaries: &[String],
     git_signals: Option<&GitHistorySignals>,
+    inheritance: &InheritanceIndex,
 ) -> Vec<Finding> {
     let mut findings = Vec::new();
     let mut seq = 0usize;
@@ -27,7 +135,7 @@ pub fn analyze_macro(
 
     // 2. Module Dependency Graph: Unstable Dependency, Dependency Cycles, Scattered Micro-Fragments
     let graph = build_dependency_graph(files);
-    detect_dependency_smells(files, &graph, &mut seq, &mut findings);
+    detect_dependency_smells(files, &graph, inheritance, &mut seq, &mut findings);
 
     // 3. Git Temporal Coupling (Co-change & Short-Term Churn)
     if let Some(git) = git_signals {
@@ -311,13 +419,12 @@ fn build_dependency_graph(files: &[CachedFileAnalysis]) -> DepGraph {
 
     for f in files {
         for imp in &f.imports {
-            if let Some(target) = resolve_import(f.lang, &f.rel_path, &imp.raw_specifier, &all_paths, &stem_index) {
-                if target != f.rel_path {
+            if let Some(target) = resolve_import(f.lang, &f.rel_path, &imp.raw_specifier, &all_paths, &stem_index)
+                && target != f.rel_path {
                     outgoing.entry(f.rel_path.clone()).or_default().insert(target.clone());
                     incoming.entry(target.clone()).or_default().insert(f.rel_path.clone());
                     edge_line.entry((f.rel_path.clone(), target)).or_insert(imp.line);
                 }
-            }
         }
     }
 
@@ -384,6 +491,7 @@ fn resolve_import(
             format!("{cleaned}.rb"),
             format!("lib/{cleaned}.rb"),
             format!("app/{cleaned}.rb"),
+            format!("app/lib/{cleaned}.rb"),
             format!("app/models/{cleaned}.rb"),
             format!("app/services/{cleaned}.rb"),
             format!("app/forms/{cleaned}.rb"),
@@ -393,6 +501,11 @@ fn resolve_import(
             format!("app/mailers/{cleaned}.rb"),
             format!("app/helpers/{cleaned}.rb"),
             format!("app/tasks/{cleaned}.rb"),
+            format!("app/serializers/{cleaned}.rb"),
+            format!("app/validators/{cleaned}.rb"),
+            format!("app/notifiers/{cleaned}.rb"),
+            format!("app/policies/{cleaned}.rb"),
+            format!("app/presenters/{cleaned}.rb"),
             format!("app/concerns/{cleaned}.rb"),
             format!("app/models/concerns/{cleaned}.rb"),
             format!("app/controllers/concerns/{cleaned}.rb"),
@@ -409,8 +522,8 @@ fn resolve_import(
             if let Some(found) = all_paths.iter().find(|p| p.ends_with(&suffix)) {
                 return Some(found.clone());
             }
-            if let Some(stem) = Path::new(cleaned).file_name().and_then(|s| s.to_str()) {
-                if let Some(matches) = stem_index.get(stem) {
+            if let Some(stem) = Path::new(cleaned).file_name().and_then(|s| s.to_str())
+                && let Some(matches) = stem_index.get(stem) {
                     if matches.len() == 1 {
                         return Some(matches[0].clone());
                     }
@@ -421,7 +534,6 @@ fn resolve_import(
                         return Some(same_dir.clone());
                     }
                 }
-            }
         }
     }
 
@@ -484,9 +596,106 @@ fn normalize_rel_path(path: &Path) -> String {
     stack.join("/")
 }
 
+fn is_namespace_parent_child(a: &str, b: &str) -> bool {
+    let check = |parent: &str, child: &str| {
+        if let Some(stem) = parent.strip_suffix(".rb") {
+            child.starts_with(stem) && child.as_bytes().get(stem.len()) == Some(&b'/')
+        } else {
+            false
+        }
+    };
+    check(a, b) || check(b, a)
+}
+
+fn classify_rails_layer(rel_path: &str) -> Option<&'static str> {
+    if rel_path.starts_with("app/models/") {
+        Some("model")
+    } else if rel_path.starts_with("app/jobs/") {
+        Some("job")
+    } else if rel_path.starts_with("app/mailers/") {
+        Some("mailer")
+    } else if rel_path.starts_with("app/controllers/") {
+        Some("controller")
+    } else if rel_path.starts_with("app/forms/") {
+        Some("form")
+    } else if rel_path.starts_with("app/components/") {
+        Some("component")
+    } else if rel_path.starts_with("app/serializers/") {
+        Some("serializer")
+    } else if rel_path.starts_with("app/validators/") {
+        Some("validator")
+    } else if rel_path.starts_with("app/helpers/") {
+        Some("helper")
+    } else if rel_path.starts_with("app/services/") {
+        Some("service")
+    } else if rel_path.starts_with("app/tasks/") || rel_path.starts_with("app/lib/tasks/") {
+        Some("task")
+    } else if rel_path.starts_with("app/notifiers/") {
+        Some("notifier")
+    } else if rel_path.starts_with("app/policies/") {
+        Some("policy")
+    } else if rel_path.starts_with("app/presenters/") {
+        Some("presenter")
+    } else if rel_path.starts_with("app/lib/") || rel_path.starts_with("lib/") {
+        Some("lib")
+    } else {
+        None
+    }
+}
+
+fn is_orm_or_framework_subclass(superclasses: &[String]) -> bool {
+    superclasses.iter().any(|s| {
+        let trimmed = s.trim().trim_start_matches("::");
+        let leaf = trimmed.rsplit("::").next().unwrap_or(trimmed);
+        matches!(
+            trimmed,
+            "ActiveRecord::Base"
+                | "ActiveHash::Base"
+                | "ActiveYaml::Base"
+                | "ActiveJSON::Base"
+                | "ActiveModel::EachValidator"
+                | "ActiveModel::Validator"
+                | "ViewComponent::Base"
+                | "ActionController::Base"
+                | "ActionController::API"
+                | "ActionMailer::Base"
+                | "ActiveJob::Base"
+                | "MaintenanceTasks::Task"
+        ) || leaf.starts_with("ActiveYaml")
+            || leaf.starts_with("ActiveHash")
+            || matches!(
+                leaf,
+                "ApplicationRecord"
+                    | "ApplicationJob"
+                    | "ApplicationMailer"
+                    | "ApplicationController"
+                    | "ApplicationForm"
+                    | "ApplicationSerializer"
+                    | "ApplicationComponent"
+                    | "ApplicationNotifier"
+                    | "ApplicationPolicy"
+                    | "StandardError"
+                    | "RuntimeError"
+            )
+    })
+}
+
+fn is_polymorphic_base_name(leaf: &str) -> bool {
+    leaf == "Base"
+        || leaf.starts_with("Base")
+        || leaf.ends_with("Base")
+        || leaf.ends_with("Tool")
+        || leaf.ends_with("Rule")
+        || leaf.ends_with("Response")
+        || leaf.ends_with("Strategy")
+        || leaf.ends_with("Handler")
+        || leaf.ends_with("Extractor")
+}
+
 fn detect_dependency_smells(
     files: &[CachedFileAnalysis],
     graph: &DepGraph,
+    inheritance: &InheritanceIndex,
     seq: &mut usize,
     findings: &mut Vec<Finding>,
 ) {
@@ -502,35 +711,97 @@ fn detect_dependency_smells(
         instability.insert(f.rel_path.as_str(), (ca, ce, i_val));
     }
 
-    // 2a. Dependency Cycles
+    // 2a. Dependency Cycles (Rails layer-aware & parent/child namespace aware)
     let mut reported_cycles: HashSet<String> = HashSet::new();
     for (src, targets) in &graph.outgoing {
         for dst in targets {
-            if let Some(dst_targets) = graph.outgoing.get(dst) {
-                if dst_targets.contains(src) {
+            if let Some(dst_targets) = graph.outgoing.get(dst)
+                && dst_targets.contains(src) {
+                    // In Ruby/Zeitwerk, parent namespace (`foo.rb`) <-> nested child (`foo/bar.rb`)
+                    // is standard co-located namespace composition, not a circular module dependency.
+                    if is_namespace_parent_child(src, dst) {
+                        continue;
+                    }
                     let mut pair = [src.clone(), dst.clone()];
                     pair.sort();
                     let key = format!("{}<->{}", pair[0], pair[1]);
                     if reported_cycles.insert(key) {
                         *seq += 1;
                         let line = *graph.edge_line.get(&(src.clone(), dst.clone())).unwrap_or(&1);
+                        let layer_a = classify_rails_layer(&pair[0]);
+                        let layer_b = classify_rails_layer(&pair[1]);
+                        let is_rails_model_pair =
+                            layer_a == Some("model") && layer_b == Some("model");
+                        let is_cross_layer = matches!((layer_a, layer_b), (Some(a), Some(b)) if a != b);
+                        let is_sti_pair = inheritance.is_subclass_of(&pair[0], &pair[1])
+                            || inheritance.is_subclass_of(&pair[1], &pair[0]);
+
+                        let (severity, impact_score, message, fix_hint) = if is_rails_model_pair {
+                            let kind_note = if is_sti_pair {
+                                "STI parent/subclass model cycle"
+                            } else {
+                                "same-layer Rails model cycle"
+                            };
+                            (
+                                Severity::Info,
+                                Severity::Info.weight() + 1.0,
+                                format!(
+                                    "Rails Model Cycle ({kind_note}): '{}' and '{}' reference each other.",
+                                    pair[0], pair[1]
+                                ),
+                                format!(
+                                    "Bidirectional ActiveRecord/model references between '{}' and '{}' are often expected; extract a shared service only if coupling grows.",
+                                    pair[0], pair[1]
+                                ),
+                            )
+                        } else if is_cross_layer {
+                            let la = layer_a.unwrap_or("other");
+                            let lb = layer_b.unwrap_or("other");
+                            (
+                                Severity::Error,
+                                Severity::Error.weight() + 3.5,
+                                format!(
+                                    "Modular Mirage (cross-layer {la} <-> {lb} cycle): circular dependency between '{}' and '{}'.",
+                                    pair[0], pair[1]
+                                ),
+                                format!(
+                                    "Break the cross-layer cycle between '{}' and '{}' by inverting the dependency direction (e.g. emit an event/callback instead of calling upward layers).",
+                                    pair[0], pair[1]
+                                ),
+                            )
+                        } else {
+                            (
+                                Severity::Error,
+                                Severity::Error.weight() + 3.0,
+                                format!(
+                                    "Modular Mirage: circular dependency between '{}' and '{}'.",
+                                    pair[0], pair[1]
+                                ),
+                                format!(
+                                    "Break the cycle between '{}' and '{}' by extracting shared types or merging artificially split files.",
+                                    pair[0], pair[1]
+                                ),
+                            )
+                        };
+
                         let mut metrics = BTreeMap::new();
                         metrics.insert("cycle_length".into(), json!(2));
                         metrics.insert("cycle_members".into(), json!(pair));
+                        if let (Some(la), Some(lb)) = (layer_a, layer_b) {
+                            metrics.insert("layers".into(), json!([la, lb]));
+                            metrics.insert("cross_layer".into(), json!(is_cross_layer));
+                        }
+                        if is_sti_pair {
+                            metrics.insert("sti_parent_child".into(), json!(true));
+                        }
                         findings.push(Finding {
                             id: format!("macro-cycle-{}", *seq),
                             rule_id: "dependency-cycle".into(),
                             layer: Layer::Macro,
-                            severity: Severity::Error,
-                            impact_score: Severity::Error.weight() + 3.0,
-                            message: format!(
-                                "Modular Mirage: circular dependency between '{}' and '{}'.",
-                                pair[0], pair[1]
-                            ),
-                            fix_hint: format!(
-                                "Break the cycle between '{}' and '{}' by extracting shared types or merging artificially split files.",
-                                pair[0], pair[1]
-                            ),
+                            severity,
+                            impact_score,
+                            message,
+                            fix_hint,
                             location: Location {
                                 file: src.clone(),
                                 start_line: line,
@@ -549,17 +820,33 @@ fn detect_dependency_smells(
                         });
                     }
                 }
-            }
         }
     }
 
     // 2b. Unstable Dependency Principle (SDP) Violation
     for (src, targets) in &graph.outgoing {
+        // Skip Rails bootstrap/configuration files (e.g. `config/environment.rb -> config/application.rb`)
+        if src.starts_with("config/") {
+            continue;
+        }
         let (src_ca, src_ce, src_i) = instability[src.as_str()];
         if src_ca < 2 || src_i > 0.45 {
             continue;
         }
         for dst in targets {
+            // Skip Ruby parent -> child namespace (e.g. `order.rb -> order/validator.rb`)
+            if is_namespace_parent_child(src, dst) {
+                continue;
+            }
+            // Skip STI parent -> own concrete subclass
+            if inheritance.is_subclass_of(dst, src) {
+                continue;
+            }
+            // Skip host class -> explicitly included/extended/prepended concern/mixin module
+            // (in Ruby, `include`/`extend`/`prepend` targets are guaranteed to be mixin Modules).
+            if inheritance.mixes_in(src, dst) {
+                continue;
+            }
             let (dst_ca, dst_ce, dst_i) = instability[dst.as_str()];
             if dst_i - src_i >= 0.35 && dst_ce >= 2 {
                 *seq += 1;
@@ -612,6 +899,15 @@ fn detect_dependency_smells(
         if !is_micro_file {
             continue;
         }
+        // An ActiveRecord/ORM/ActiveYaml model or Rails framework entity owns its own schema/role,
+        // never a scattered single-use helper fragment.
+        if is_orm_or_framework_subclass(&f.superclasses) {
+            continue;
+        }
+        // Polymorphic strategy/tool/response subclasses registered in a factory or catalog are clean OOP.
+        if inheritance.is_polymorphic_subclass(f) {
+            continue;
+        }
         let fname = Path::new(&f.rel_path)
             .file_name()
             .and_then(|s| s.to_str())
@@ -634,8 +930,8 @@ fn detect_dependency_smells(
             continue;
         }
 
-        if ca == 1 && ce >= 1 {
-            if let Some(sole_caller) = graph.incoming.get(&f.rel_path).and_then(|s| s.iter().next()) {
+        if ca == 1 && ce >= 1
+            && let Some(sole_caller) = graph.incoming.get(&f.rel_path).and_then(|s| s.iter().next()) {
                 let same_dir = Path::new(&f.rel_path).parent() == Path::new(sole_caller).parent();
                 if same_dir {
                     *seq += 1;
@@ -678,7 +974,6 @@ fn detect_dependency_smells(
                     });
                 }
             }
-        }
     }
 }
 

@@ -7,7 +7,8 @@ use crate::cache::{hash_str, AnalysisCache, CachedFileAnalysis, CachedFunctionCl
 use crate::config::MmmConfig;
 use crate::git::{collect_git_history, DiffScope};
 use crate::model::{
-    ContextLine, Finding, FunctionMetrics, Layer, LayerScores, Location, Severity, Summary,
+    ComplexityDistribution, ComplexitySummary, ContextLine, Finding, FunctionMetrics, Layer,
+    LayerScores, Location, Severity, Summary,
 };
 use crate::uast::{parse_file, SourceLang};
 use globset::{Glob, GlobSet, GlobSetBuilder};
@@ -61,8 +62,8 @@ pub fn run_analysis(target: &Path, opts: &AnalysisOptions) -> Result<AnalysisRes
     let mut file_sources: HashMap<String, String> = HashMap::new();
 
     if canonical.is_file() {
-        if let Some(lang) = SourceLang::from_path(&canonical) {
-            if allowed_langs.contains(&lang) {
+        if let Some(lang) = SourceLang::from_path(&canonical)
+            && allowed_langs.contains(&lang) {
                 let source = fs::read_to_string(&canonical)
                     .map_err(|e| format!("failed to read {}: {e}", canonical.display()))?;
                 let rel = canonical
@@ -80,7 +81,6 @@ pub fn run_analysis(target: &Path, opts: &AnalysisOptions) -> Result<AnalysisRes
                     content_hash: ch,
                 });
             }
-        }
     } else {
         let walker = WalkBuilder::new(&canonical)
             .hidden(true)
@@ -157,14 +157,12 @@ pub fn run_analysis(target: &Path, opts: &AnalysisOptions) -> Result<AnalysisRes
 
     // Parallel per-file parsing & Micro/Meso/Custom analysis via Rayon (cccc / ast-grep architecture)
     let analyze_one = |df: &DiscoveredFile| -> Option<CachedFileAnalysis> {
-        if opts.cache_path.is_some() {
-            if let Some(entry) = prev_cache.entries.get(&df.rel_path) {
-                if entry.content_hash == df.content_hash && entry.config_hash == config_hash {
+        if opts.cache_path.is_some()
+            && let Some(entry) = prev_cache.entries.get(&df.rel_path)
+                && entry.content_hash == df.content_hash && entry.config_hash == config_hash {
                     cache_hits_counter.fetch_add(1, Ordering::Relaxed);
                     return Some(entry.clone());
                 }
-            }
-        }
 
         let uf = parse_file(
             df.rel_path.clone(),
@@ -247,6 +245,11 @@ pub fn run_analysis(target: &Path, opts: &AnalysisOptions) -> Result<AnalysisRes
             clone_candidates,
             function_metrics,
             per_file_findings,
+            defined_types: uf.defined_types,
+            superclasses: uf.superclasses,
+            superclass_imports: uf.superclass_imports,
+            mixin_imports: uf.mixin_imports,
+            is_module_only: uf.is_module_only,
         })
     };
 
@@ -277,6 +280,10 @@ pub fn run_analysis(target: &Path, opts: &AnalysisOptions) -> Result<AnalysisRes
     let mut total_functions = 0usize;
     let mut supp_by_file: HashMap<&str, &[crate::uast::Suppression]> = HashMap::new();
 
+    // Cross-file inheritance & mixin index (used both to confirm Ruby abstract template base classes
+    // and for Rails-aware macro dependency/scattered checks).
+    let inheritance = macro_layer::build_inheritance_index(&analyzed_files);
+
     for af in &analyzed_files {
         total_functions += af.functions_count;
         if af.has_syntax_error {
@@ -284,7 +291,16 @@ pub fn run_analysis(target: &Path, opts: &AnalysisOptions) -> Result<AnalysisRes
         }
         supp_by_file.insert(af.rel_path.as_str(), af.suppressions.as_slice());
         all_fn_metrics.extend(af.function_metrics.clone());
-        raw_findings.extend(af.per_file_findings.clone());
+        let is_inherited_base = inheritance.is_inherited_or_mixed_in(&af.rel_path);
+        for f in &af.per_file_findings {
+            if is_inherited_base
+                && f.rule_id == "ai-slop-stub"
+                && f.metrics.get("abstract_candidate") == Some(&json!(true))
+            {
+                continue;
+            }
+            raw_findings.push(f.clone());
+        }
     }
 
     // Macro layer (cross-file clones, Zeitwerk/import dependencies, Git co-change/churn)
@@ -298,6 +314,7 @@ pub fn run_analysis(target: &Path, opts: &AnalysisOptions) -> Result<AnalysisRes
         &opts.config.thresholds,
         &opts.config.isolated_boundaries,
         git_signals.as_ref(),
+        &inheritance,
     ));
 
     // Apply ast-grep-style inline suppressions (`mmm-ignore`) and `[rules]` severity overrides
@@ -306,15 +323,14 @@ pub fn run_analysis(target: &Path, opts: &AnalysisOptions) -> Result<AnalysisRes
     for mut f in raw_findings {
         // Never suppress syntax parse errors
         if f.layer != Layer::Syntax {
-            if let Some(supps) = supp_by_file.get(f.location.file.as_str()) {
-                if supps
+            if let Some(supps) = supp_by_file.get(f.location.file.as_str())
+                && supps
                     .iter()
                     .any(|s| s.matches(f.location.start_line, &f.rule_id))
                 {
                     suppressed_findings += 1;
                     continue;
                 }
-            }
             let Some(eff_sev) = opts.config.resolve_rule_severity(&f.rule_id, f.severity) else {
                 suppressed_findings += 1;
                 continue;
@@ -369,11 +385,10 @@ pub fn run_analysis(target: &Path, opts: &AnalysisOptions) -> Result<AnalysisRes
             if opts.diff_scope.is_some() && !f.in_diff {
                 return false;
             }
-            if let Some(layer) = opts.filter_layer {
-                if f.layer != layer {
+            if let Some(layer) = opts.filter_layer
+                && f.layer != layer {
                     return false;
                 }
-            }
             if let Some(file_pat) = &opts.filter_file {
                 let main_match = f.location.file.contains(file_pat.as_str());
                 let rel_match = f
@@ -400,8 +415,9 @@ pub fn run_analysis(target: &Path, opts: &AnalysisOptions) -> Result<AnalysisRes
         .cloned()
         .collect();
 
-    let max_cognitive_observed = all_fn_metrics.iter().map(|m| m.cognitive).max().unwrap_or(0);
-    let max_cyclomatic_observed = all_fn_metrics.iter().map(|m| m.cyclomatic).max().unwrap_or(0);
+    let complexity = compute_complexity_summary(&all_fn_metrics);
+    let max_cognitive_observed = complexity.cognitive.max;
+    let max_cyclomatic_observed = complexity.cyclomatic.max;
 
     // cccc-style cross-file top function ranking
     let top_functions = if let Some(n) = opts.top_cognitive {
@@ -466,6 +482,7 @@ pub fn run_analysis(target: &Path, opts: &AnalysisOptions) -> Result<AnalysisRes
         total_findings: filtered_findings.len(),
         by_layer,
         by_severity,
+        complexity,
         scores,
         grade,
         status,
@@ -576,6 +593,34 @@ fn compute_scores(findings: &[Finding], file_count: usize, diff_mode: bool) -> L
         macro_modular_mirage: macro_s,
         overall_debt: overall,
         verification_tax,
+    }
+}
+
+fn compute_complexity_summary(metrics: &[FunctionMetrics]) -> ComplexitySummary {
+    let mut cog: Vec<usize> = metrics.iter().map(|m| m.cognitive).collect();
+    let mut cyc: Vec<usize> = metrics.iter().map(|m| m.cyclomatic).collect();
+    ComplexitySummary {
+        cognitive: compute_distribution(&mut cog),
+        cyclomatic: compute_distribution(&mut cyc),
+    }
+}
+
+fn compute_distribution(values: &mut [usize]) -> ComplexityDistribution {
+    if values.is_empty() {
+        return ComplexityDistribution::default();
+    }
+    values.sort_unstable();
+    let n = values.len();
+    let pct = |p: usize| -> usize {
+        // Nearest-rank percentile (1-indexed ceil(p/100 * N))
+        let rank = (p * n).div_ceil(100).clamp(1, n);
+        values[rank - 1]
+    };
+    ComplexityDistribution {
+        median: pct(50),
+        p90: pct(90),
+        p95: pct(95),
+        max: values[n - 1],
     }
 }
 

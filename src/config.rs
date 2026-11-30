@@ -8,6 +8,7 @@ use std::path::{Path, PathBuf};
 /// (auto-discovered by walking up ancestor directories, inspired by `moznion/cccc` & `ast-grep`).
 #[derive(Debug, Clone, Serialize, Deserialize)]
 #[serde(default)]
+#[derive(Default)]
 pub struct MmmConfig {
     /// Restrict analysis to these languages (canonical names or aliases, e.g. ["ruby", "ts"])
     pub languages: Vec<String>,
@@ -44,6 +45,7 @@ pub struct ThresholdConfig {
     pub min_clone_ast_nodes: usize,
     pub min_clone_lines: usize,
     pub max_score: Option<f64>,
+    pub fail_on: Option<Severity>,
 }
 
 impl Default for ThresholdConfig {
@@ -57,6 +59,7 @@ impl Default for ThresholdConfig {
             min_clone_ast_nodes: 25,
             min_clone_lines: 8,
             max_score: None,
+            fail_on: None,
         }
     }
 }
@@ -98,22 +101,6 @@ fn default_custom_fix() -> String {
     "Refactor the matched construct according to project custom rule guidelines.".to_string()
 }
 
-impl Default for MmmConfig {
-    fn default() -> Self {
-        Self {
-            languages: Vec::new(),
-            exclude_languages: Vec::new(),
-            exclude: Vec::new(),
-            include_tests: false,
-            isolated_boundaries: Vec::new(),
-            jobs: 0,
-            cache: false,
-            thresholds: ThresholdConfig::default(),
-            rules: BTreeMap::new(),
-            custom_rules: Vec::new(),
-        }
-    }
-}
 
 impl MmmConfig {
     /// Resolve effective severity for a rule ID; returns None if overridden to "off".

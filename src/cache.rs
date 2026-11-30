@@ -7,7 +7,7 @@ use std::fs;
 use std::hash::{Hash, Hasher};
 use std::path::Path;
 
-const CACHE_SCHEMA_VERSION: u32 = 1;
+const CACHE_SCHEMA_VERSION: u32 = 2;
 
 /// Lightweight cached summary of a single parsed file (inspired by `moznion/cccc --cache`).
 /// Keeps macro cross-file analysis accurate without re-running Tree-sitter on unchanged files.
@@ -39,6 +39,16 @@ pub struct CachedFileAnalysis {
     pub clone_candidates: Vec<CachedFunctionCloneInfo>,
     pub function_metrics: Vec<FunctionMetrics>,
     pub per_file_findings: Vec<Finding>,
+    #[serde(default)]
+    pub defined_types: Vec<String>,
+    #[serde(default)]
+    pub superclasses: Vec<String>,
+    #[serde(default)]
+    pub superclass_imports: Vec<String>,
+    #[serde(default)]
+    pub mixin_imports: Vec<String>,
+    #[serde(default)]
+    pub is_module_only: bool,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]

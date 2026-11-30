@@ -287,6 +287,17 @@ pub fn render_check_human(report: &CheckReport) -> String {
         s.suppressed_findings
     ));
     out.push_str(&format!(
+        "  complexity => cognitive(p50={} p90={} p95={} max={}) | cyclomatic(p50={} p90={} p95={} max={})\n",
+        s.complexity.cognitive.median,
+        s.complexity.cognitive.p90,
+        s.complexity.cognitive.p95,
+        s.complexity.cognitive.max,
+        s.complexity.cyclomatic.median,
+        s.complexity.cyclomatic.p90,
+        s.complexity.cyclomatic.p95,
+        s.complexity.cyclomatic.max,
+    ));
+    out.push_str(&format!(
         "  scores => micro(cognitive): {:.1} | meso(procedural): {:.1} | macro(mirage): {:.1}",
         s.scores.micro_cognitive_load, s.scores.meso_procedural_debt, s.scores.macro_modular_mirage
     ));
@@ -448,6 +459,7 @@ pub fn generate_schema_json() -> serde_json::Value {
                     { "name": "--compact", "type": "bool", "default": false, "description": "Emit compact single-line JSON (lowest token usage)" },
                     { "name": "--human", "type": "bool", "default": false, "description": "Shorthand for --format human" },
                     { "name": "--max-score", "type": "optional<f64>", "description": "Fail loudly (exit 2) if overall_debt exceeds threshold" },
+                    { "name": "--fail-on", "type": "optional<enum>", "enum": ["info", "warning", "error", "critical"], "description": "Fail loudly (exit 2) if any finding in scope meets or exceeds this severity" },
                     { "name": "--max-cognitive", "type": "optional<usize>", "description": "Cognitive complexity threshold & exit gate (cccc-style)" },
                     { "name": "--max-cyclomatic", "type": "optional<usize>", "description": "Cyclomatic complexity threshold & exit gate (cccc-style)" },
                     { "name": "--top-cognitive", "type": "optional<usize>", "description": "Include top-N most cognitively complex functions across files" },
@@ -519,11 +531,11 @@ description: Use the `mmm` CLI to detect and autonomously refactor Modular Mirag
    ```bash
    mmm check . --lang ruby --cache --limit 20
    ```
-   For PR/change-only Verification Tax:
+   For PR/change-only Verification Tax and CI severity gating:
    ```bash
-   mmm check . --diff HEAD~1
+   mmm check . --diff HEAD~1 --fail-on error
    ```
-   For cross-file complexity ranking (`cccc`-style):
+   For cross-file complexity ranking (`cccc`-style; `summary.complexity` also includes `median`/`p90`/`p95`/`max` rollups):
    ```bash
    mmm check . --top-cognitive 10
    ```

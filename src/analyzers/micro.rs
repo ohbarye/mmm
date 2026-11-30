@@ -398,10 +398,10 @@ fn detect_atoms_of_confusion(
         if let Some(cond) = node.children.iter().find(|c| c.field_name.as_deref() == Some("condition")) {
             let has_unparenthesized_assign = if file.lang == SourceLang::Ruby {
                 // Follow RuboCop `Lint/AssignmentInCondition`: `if (x = expr)` is idiomatic Ruby;
-                // only flag unparenthesized `if x = expr`.
+                // only flag unparenthesized `if x = expr` (never assignments nested inside a block/closure).
                 contains_unparenthesized_assignment(cond, false)
             } else {
-                contains_kind(cond, UKind::AssignmentExpr)
+                contains_kind_outside_closures(cond, UKind::AssignmentExpr)
             };
             if has_unparenthesized_assign {
                 *seq += 1;
@@ -434,19 +434,26 @@ fn detect_atoms_of_confusion(
             let (and_count, or_count, neg_count) = count_boolean_ops(cond);
             let total_ops = and_count + or_count;
             let mixed_ops = and_count > 0 && or_count > 0;
-            if (mixed_ops && total_ops >= 2) || total_ops >= 3 || neg_count >= 2 {
+            let unparenthesized_mixed = has_unparenthesized_mixed_bool_ops(cond, None);
+            if unparenthesized_mixed
+                || total_ops >= 3
+                || (neg_count >= 2 && total_ops >= 2)
+                || neg_count >= 3
+            {
                 *seq += 1;
                 let mut metrics = BTreeMap::new();
                 metrics.insert("and_ops".into(), json!(and_count));
                 metrics.insert("or_ops".into(), json!(or_count));
                 metrics.insert("negations".into(), json!(neg_count));
                 metrics.insert("mixed_precedence".into(), json!(mixed_ops));
+                metrics.insert("unparenthesized_mixed".into(), json!(unparenthesized_mixed));
                 findings.push(Finding {
                     id: format!("micro-{}-{}", file.rel_path, *seq),
                     rule_id: "complex-boolean-condition".into(),
                     layer: Layer::Micro,
                     severity: Severity::Warning,
-                    impact_score: Severity::Warning.weight() + if mixed_ops { 2.0 } else { 1.0 },
+                    impact_score: Severity::Warning.weight()
+                        + if unparenthesized_mixed { 2.0 } else { 1.0 },
                     message: format!(
                         "Atom of Confusion: complex boolean condition in '{}' (&&:{}, ||:{}, negations:{}).",
                         func.name, and_count, or_count, neg_count
@@ -467,13 +474,12 @@ fn detect_atoms_of_confusion(
         }
 
         // Atom 3: Omitted braces in JS/TS control-flow statements
-        if matches!(file.lang, SourceLang::TypeScript | SourceLang::Tsx | SourceLang::JavaScript) {
-            if let Some(body) = node
+        if matches!(file.lang, SourceLang::TypeScript | SourceLang::Tsx | SourceLang::JavaScript)
+            && let Some(body) = node
                 .children
                 .iter()
                 .find(|c| matches!(c.field_name.as_deref(), Some("consequence") | Some("body")))
-            {
-                if body.kind != UKind::Block && body.kind != UKind::IfStmt {
+                && body.kind != UKind::Block && body.kind != UKind::IfStmt {
                     *seq += 1;
                     let mut metrics = BTreeMap::new();
                     metrics.insert("atom".into(), json!("omitted_braces"));
@@ -500,8 +506,6 @@ fn detect_atoms_of_confusion(
                         in_diff: false,
                     });
                 }
-            }
-        }
     }
 
     for child in &node.children {
@@ -523,17 +527,43 @@ fn contains_kind(node: &UNode, target: UKind) -> bool {
     node.children.iter().any(|c| contains_kind(c, target))
 }
 
+fn contains_kind_outside_closures(node: &UNode, target: UKind) -> bool {
+    if matches!(node.kind, UKind::Block | UKind::FunctionDecl) {
+        return false;
+    }
+    if node.kind == target {
+        return true;
+    }
+    node.children
+        .iter()
+        .any(|c| contains_kind_outside_closures(c, target))
+}
+
 fn contains_unparenthesized_assignment(node: &UNode, inside_parens: bool) -> bool {
+    // Do not descend into Ruby blocks/lambdas or nested closures passed as arguments
+    // inside a condition (e.g. `if check(item) { visited = true; ... }`).
+    if matches!(node.kind, UKind::Block | UKind::FunctionDecl) {
+        return false;
+    }
     if node.kind == UKind::AssignmentExpr {
         return !inside_parens;
     }
-    let next_parens = inside_parens || node.raw_kind == "parenthesized_statements";
+    let next_parens = inside_parens
+        || matches!(
+            node.raw_kind.as_str(),
+            "parenthesized_statements" | "parenthesized_expression"
+        );
     node.children
         .iter()
         .any(|c| contains_unparenthesized_assignment(c, next_parens))
 }
 
 fn count_boolean_ops(node: &UNode) -> (usize, usize, usize) {
+    // Boolean operators inside a predicate's callback/block (e.g. `items.any? { |x| x.a && x.b }`)
+    // belong to the inner predicate scope, not the outer condition.
+    if matches!(node.kind, UKind::Block | UKind::FunctionDecl) {
+        return (0, 0, 0);
+    }
     let mut ands = 0;
     let mut ors = 0;
     let mut negs = 0;
@@ -550,6 +580,35 @@ fn count_boolean_ops(node: &UNode) -> (usize, usize, usize) {
         negs += n;
     }
     (ands, ors, negs)
+}
+
+fn has_unparenthesized_mixed_bool_ops(node: &UNode, parent_op: Option<BoolOpGroup>) -> bool {
+    if matches!(node.kind, UKind::Block | UKind::FunctionDecl) {
+        return false;
+    }
+    if matches!(
+        node.raw_kind.as_str(),
+        "parenthesized_statements" | "parenthesized_expression"
+    ) || node.kind == UKind::CallExpr
+    {
+        return node
+            .children
+            .iter()
+            .any(|c| has_unparenthesized_mixed_bool_ops(c, None));
+    }
+    if node.kind == UKind::BinaryBoolExpr {
+        let op = extract_bool_op_group(node);
+        if parent_op.is_some() && op.is_some() && parent_op != op {
+            return true;
+        }
+        return node
+            .children
+            .iter()
+            .any(|c| has_unparenthesized_mixed_bool_ops(c, op));
+    }
+    node.children
+        .iter()
+        .any(|c| has_unparenthesized_mixed_bool_ops(c, parent_op))
 }
 
 fn detect_cryptic_identifiers(file: &UFile, func: &UFunction, seq: &mut usize, findings: &mut Vec<Finding>) {

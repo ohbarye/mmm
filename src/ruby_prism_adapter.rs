@@ -4,12 +4,13 @@ use crate::uast::{
 };
 use cccc_core::report::FunctionReport;
 use ruby_prism::{
-    AndNode, BeginNode, CallNode, CaseMatchNode, CaseNode, ClassNode, ConstantPathNode,
+    AndNode, BeginNode, BlockNode, CallNode, CaseMatchNode, CaseNode, ClassNode, ConstantPathNode,
     ConstantReadNode, DefNode, ElseNode, FloatNode, ForNode, IfNode, InNode, InstanceVariableReadNode,
-    InstanceVariableWriteNode, IntegerNode, LocalVariableAndWriteNode, LocalVariableOperatorWriteNode,
-    LocalVariableOrWriteNode, LocalVariableReadNode, LocalVariableWriteNode, ModuleNode,
-    Node as PrismNode, OrNode, ParenthesesNode, RescueModifierNode, RescueNode, ReturnNode,
-    StringNode, SymbolNode, UnlessNode, UntilNode, Visit, WhenNode, WhileNode, parse,
+    InstanceVariableWriteNode, IntegerNode, LambdaNode, LocalVariableAndWriteNode,
+    LocalVariableOperatorWriteNode, LocalVariableOrWriteNode, LocalVariableReadNode,
+    LocalVariableWriteNode, ModuleNode, Node as PrismNode, OrNode, ParenthesesNode,
+    RescueModifierNode, RescueNode, ReturnNode, StringNode, SymbolNode, UnlessNode, UntilNode,
+    Visit, WhenNode, WhileNode, parse,
 };
 use std::collections::{HashMap, HashSet};
 use std::path::Path;
@@ -61,9 +62,10 @@ pub fn parse_ruby_with_prism_and_cccc(
     let suppressions = parse_suppressions(&comments);
 
     let mut builder = PrismUastBuilder::new(&source, &line_starts);
-    let root_node = result.node();
-    builder.visit(&root_node);
-    drop(root_node);
+    {
+        let root_node = result.node();
+        builder.visit(&root_node);
+    }
     drop(result);
 
     let root = UNode {
@@ -85,14 +87,22 @@ pub fn parse_ruby_with_prism_and_cccc(
 
     // Deduplicate imports while keeping first occurrence line
     let mut seen_imports: HashSet<String> = HashSet::new();
+    let defined_paths = builder.defined_paths;
     let imports: Vec<UImport> = builder
         .imports
         .into_iter()
         .filter(|imp| {
-            !builder.defined_paths.contains(&imp.raw_specifier)
+            !defined_paths.contains(&imp.raw_specifier)
                 && seen_imports.insert(imp.raw_specifier.clone())
         })
         .collect();
+
+    let mut defined_types: Vec<String> = defined_paths.into_iter().collect();
+    defined_types.sort();
+    let superclasses = builder.superclasses;
+    let superclass_imports = builder.superclass_imports;
+    let mixin_imports = builder.mixin_imports;
+    let is_module_only = builder.module_count > 0 && builder.class_count == 0;
 
     let line_count = source.lines().count().max(1);
 
@@ -111,6 +121,11 @@ pub fn parse_ruby_with_prism_and_cccc(
         suppressions,
         cccc_metrics,
         cccc_line_metrics,
+        defined_types,
+        superclasses,
+        superclass_imports,
+        mixin_imports,
+        is_module_only,
     })
 }
 
@@ -153,6 +168,11 @@ struct PrismUastBuilder<'a> {
     namespace_stack: Vec<String>,
     defined_paths: HashSet<String>,
     imports: Vec<UImport>,
+    superclasses: Vec<String>,
+    superclass_imports: Vec<String>,
+    mixin_imports: Vec<String>,
+    class_count: usize,
+    module_count: usize,
 }
 
 impl<'a> PrismUastBuilder<'a> {
@@ -164,6 +184,11 @@ impl<'a> PrismUastBuilder<'a> {
             namespace_stack: Vec::new(),
             defined_paths: HashSet::new(),
             imports: Vec::new(),
+            superclasses: Vec::new(),
+            superclass_imports: Vec::new(),
+            mixin_imports: Vec::new(),
+            class_count: 0,
+            module_count: 0,
         }
     }
 
@@ -205,40 +230,49 @@ impl<'a> PrismUastBuilder<'a> {
         self.stack.pop().unwrap_or_default()
     }
 
-    fn record_zeitwerk_const(&mut self, raw_const: &str, line: usize) {
+    fn record_zeitwerk_const(&mut self, raw_const: &str, line: usize) -> Vec<String> {
         let cleaned = raw_const.trim();
         if cleaned.is_empty() {
-            return;
+            return Vec::new();
         }
         // Skip ALL_CAPS constants (e.g. `MAX_RETRIES`, `DEFAULT_LIMIT`, `TIMEOUT`)
         let leaf = cleaned.rsplit("::").next().unwrap_or(cleaned);
         if is_screaming_const(leaf) || is_ruby_stdlib_or_framework_const(cleaned) {
-            return;
+            return Vec::new();
         }
 
         let snake = ruby_const_to_path(cleaned);
         if snake.is_empty() {
-            return;
+            return Vec::new();
         }
 
-        // If not rooted (`::Foo`), also emit namespace-qualified candidate for Rails Zeitwerk resolution
+        let mut specs = Vec::new();
+        // If not rooted (`::Foo`), emit candidates for each enclosing lexical namespace prefix
+        // (mirrors Ruby's `Module.nesting` constant lookup order).
         if !cleaned.starts_with("::") && !self.namespace_stack.is_empty() {
-            let ns_prefix = self
+            let ns_parts: Vec<String> = self
                 .namespace_stack
                 .iter()
                 .map(|s| ruby_const_to_path(s))
-                .collect::<Vec<_>>()
-                .join("/");
-            let scoped = format!("{ns_prefix}/{snake}");
-            self.imports.push(UImport {
-                raw_specifier: format!("zeitwerk:{scoped}"),
-                line,
-            });
+                .filter(|s| !s.is_empty())
+                .collect();
+            for depth in (1..=ns_parts.len()).rev() {
+                let ns_prefix = ns_parts[..depth].join("/");
+                let spec = format!("zeitwerk:{ns_prefix}/{snake}");
+                self.imports.push(UImport {
+                    raw_specifier: spec.clone(),
+                    line,
+                });
+                specs.push(spec);
+            }
         }
+        let top_spec = format!("zeitwerk:{snake}");
         self.imports.push(UImport {
-            raw_specifier: format!("zeitwerk:{snake}"),
+            raw_specifier: top_spec.clone(),
             line,
         });
+        specs.push(top_spec);
+        specs
     }
 
     fn emit_single_rescue(&mut self, node: &RescueNode<'_>) {
@@ -288,15 +322,24 @@ impl<'pr> Visit<'pr> for PrismUastBuilder<'_> {
             .slice(cp.location().start() as usize, cp.location().end() as usize)
             .to_string();
 
-        self.namespace_stack.push(class_name.clone());
-        self.register_defined_const(&class_name);
+        self.class_count += 1;
 
-        // Superclass IS an external dependency (e.g. `class Foo < ApplicationForm` or `< BaseRule`)
+        // Superclass is resolved in the enclosing namespace (before pushing `class_name`).
         if let Some(sup) = node.superclass() {
             let sloc = sup.location();
-            let sname = self.slice(sloc.start() as usize, sloc.end() as usize).to_string();
-            self.record_zeitwerk_const(&sname, offset_to_line(self.line_starts, sloc.start() as usize));
+            let sname = self.slice(sloc.start() as usize, sloc.end() as usize).trim().to_string();
+            if !sname.is_empty() {
+                self.superclasses.push(sname.clone());
+                let specs = self.record_zeitwerk_const(
+                    &sname,
+                    offset_to_line(self.line_starts, sloc.start() as usize),
+                );
+                self.superclass_imports.extend(specs);
+            }
         }
+
+        self.namespace_stack.push(class_name.clone());
+        self.register_defined_const(&class_name);
 
         let children = self.collect(|b| {
             if let Some(body) = node.body() {
@@ -322,6 +365,7 @@ impl<'pr> Visit<'pr> for PrismUastBuilder<'_> {
             .slice(cp.location().start() as usize, cp.location().end() as usize)
             .to_string();
 
+        self.module_count += 1;
         self.namespace_stack.push(mod_name.clone());
         self.register_defined_const(&mod_name);
 
@@ -712,13 +756,12 @@ impl<'pr> Visit<'pr> for PrismUastBuilder<'_> {
             if let Some(els) = node.else_clause() {
                 b.visit_else_node(&els);
             }
-            if let Some(ens) = node.ensure_clause() {
-                if let Some(stmts) = ens.statements() {
+            if let Some(ens) = node.ensure_clause()
+                && let Some(stmts) = ens.statements() {
                     for s in &stmts.body() {
                         b.visit(&s);
                     }
                 }
-            }
         });
         self.emit(UNode {
             kind: UKind::TryStmt,
@@ -1015,17 +1058,17 @@ impl<'pr> Visit<'pr> for PrismUastBuilder<'_> {
                     }
                 }
             }
-        } else if matches!(method_name.as_str(), "include" | "extend" | "prepend") {
-            if let Some(args) = node.arguments() {
+        } else if matches!(method_name.as_str(), "include" | "extend" | "prepend")
+            && let Some(args) = node.arguments() {
                 for arg in &args.arguments() {
                     if arg.as_constant_read_node().is_some() || arg.as_constant_path_node().is_some() {
                         let aloc = arg.location();
                         let cname = self.slice(aloc.start() as usize, aloc.end() as usize).to_string();
-                        self.record_zeitwerk_const(&cname, line);
+                        let specs = self.record_zeitwerk_const(&cname, line);
+                        self.mixin_imports.extend(specs);
                     }
                 }
             }
-        }
 
         // Unary `!expr` or `not expr` in Prism is a CallNode named "!"
         if method_name == "!" && node.arguments().is_none() {
@@ -1072,6 +1115,40 @@ impl<'pr> Visit<'pr> for PrismUastBuilder<'_> {
             raw_kind: "call".into(),
             span: self.span_of(loc.start() as usize, loc.end() as usize),
             text_snippet: Some(method_name),
+            field_name: None,
+            children,
+        });
+    }
+
+    fn visit_block_node(&mut self, node: &BlockNode<'pr>) {
+        let loc = node.location();
+        let children = self.collect(|b| {
+            if let Some(body) = node.body() {
+                b.visit(&body);
+            }
+        });
+        self.emit(UNode {
+            kind: UKind::Block,
+            raw_kind: "do_block".into(),
+            span: self.span_of(loc.start() as usize, loc.end() as usize),
+            text_snippet: None,
+            field_name: None,
+            children,
+        });
+    }
+
+    fn visit_lambda_node(&mut self, node: &LambdaNode<'pr>) {
+        let loc = node.location();
+        let children = self.collect(|b| {
+            if let Some(body) = node.body() {
+                b.visit(&body);
+            }
+        });
+        self.emit(UNode {
+            kind: UKind::Block,
+            raw_kind: "lambda".into(),
+            span: self.span_of(loc.start() as usize, loc.end() as usize),
+            text_snippet: None,
             field_name: None,
             children,
         });

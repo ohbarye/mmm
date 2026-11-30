@@ -12,46 +12,42 @@ This document captures the current state, key design decisions, and prioritized 
     - Pass 2 walks `ruby_prism::parse` via `Visit` to build `mmm`'s UAST, extract comments / `# mmm-ignore` suppressions, compute normalized AST clone fingerprints, and build a **Rails Zeitwerk constant-reference dependency graph**.
   - **TS / TSX / JS / Python / Rust**: Tree-sitter grammars normalized into the same UAST.
 - **Diagnostic Layers**:
-  - **Micro**: Cognitive & Cyclomatic complexity, Atoms of Confusion (`nested-ternary`, `assignment-in-condition` with RuboCop-style parenthesized Ruby allowance, `complex-boolean-condition`, `omitted-braces`, `ruby-precedence-logic`), `deep-nesting`, `cryptic-identifier`.
-  - **Meso**: `long-method`, `too-many-branches`, `ai-slop-stub` (respects idiomatic Ruby `base.rb` / `*_base.rb` `raise NotImplementedError`).
-  - **Macro (Modular Mirage)**: Union-Find clustered `cross-file-duplicate-ast` (local variables α-renamed, call/constant/symbol tokens preserved, `--boundary` / `isolated_boundaries` respected), `dependency-cycle`, `unstable-dependency` (SDP $I = \frac{C_e}{C_a + C_e}$), `scattered-functionality`, and `git-cochange-coupling` / `git-short-term-churn` (250-commit window, automatically ignoring `impl + spec` pairs).
+  - **Micro**: Cognitive & Cyclomatic complexity, Atoms of Confusion (`nested-ternary`, `assignment-in-condition` with RuboCop-style parenthesized Ruby allowance and block/closure scoping, `complex-boolean-condition` with unparenthesized mixed-precedence detection and block scoping, `omitted-braces`, `ruby-precedence-logic`), `deep-nesting`, `cryptic-identifier`.
+  - **Meso**: `long-method`, `too-many-branches`, `ai-slop-stub` (respects idiomatic Ruby abstract base classes/concerns via both local and cross-file inheritance analysis, conditional/early-return guards, and exact `NotImplementedError` matching).
+  - **Macro (Modular Mirage)**: Union-Find clustered `cross-file-duplicate-ast` (local variables α-renamed, call/constant/symbol tokens preserved, `--boundary` / `isolated_boundaries` respected), Rails layer-aware `dependency-cycle` (excludes parent/child namespace pairs, downgrades same-layer `model <-> model` cycles to `info`, keeps cross-layer cycles like `job <-> model` at `error`), `unstable-dependency` (SDP $I = \frac{C_e}{C_a + C_e}$; respects Ruby concerns/mixins, parent/child namespaces, STI subclasses, and `config/` bootstrap), `scattered-functionality` (skips ActiveRecord/ORM/ActiveYaml entities and polymorphic subclasses), and `git-cochange-coupling` / `git-short-term-churn` (250-commit window, automatically ignoring `impl + spec` pairs).
 - **Agent-First CLI & Tooling**:
-  - JSON default (`--compact`, `--human`, `--format simple|jsonl|sarif`), `--limit`/`--offset`, `-C <lines>`, `--diff [BASE]` (`verification_tax`), HATEOAS `next_actions`, `mmm schema`, `mmm skill`.
+  - JSON default (`--compact`, `--human`, `--format simple|jsonl|sarif`), `--limit`/`--offset`, `-C <lines>`, `--diff [BASE]` (`verification_tax`), `--fail-on <severity>` gate, `summary.complexity` percentile rollups (`median`/`p90`/`p95`/`max`), HATEOAS `next_actions`, `mmm schema`, `mmm skill`.
   - Read-only `mmm check` (never creates `.mmm/` inside target repos).
   - `mmm snapshot` + `mmm verify --verify-cmd` retention gate (rejects both failing tests and Modular Mirage score gaming).
-  - Rayon parallelism (`-j`) + content-hash cache (`--cache`), auto-discovered `mmm.toml` / `.mmm.toml`, `ast-grep`-style `[[custom_rules]]`, `[rules]` severity overrides, inline `# mmm-ignore`.
+  - Rayon parallelism (`-j`) + content-hash cache (`--cache`, schema v2), auto-discovered `mmm.toml` / `.mmm.toml`, `ast-grep`-style `[[custom_rules]]`, `[rules]` severity overrides, inline `# mmm-ignore`.
 - **CI / Release Automation**:
   - `.github/workflows/ci.yml`: Runs `cargo test --locked` and `cargo build --release --locked` on Ubuntu + macOS.
   - `.github/workflows/release.yml`: Tag push (`v*`) builds and publishes prebuilt archives (`aarch64-apple-darwin`, `x86_64-unknown-linux-gnu`, `aarch64-unknown-linux-gnu`) + `SHA256SUMS.txt` to GitHub Releases.
-- **Test Status**: 9/9 integration tests passing in `tests/integration.rs` with zero compiler warnings.
+- **Test Status**: 10/10 integration tests passing in `tests/integration.rs` with zero compiler and clippy warnings.
 
 ---
 
 ## 2. Prioritized Next Steps (Backlog for Next Sessions)
 
-### P1 — High-Impact Rails / Signal-to-Noise Improvements
-1. **Rails Layer-Aware Cycle Weighting (`src/analyzers/macro_layer.rs`)**:
-   - Currently all 2-node Zeitwerk `dependency-cycle` findings are `Severity::Error`.
-   - In Rails, ActiveRecord `Model <-> Model` bidirectional associations (`has_many` / `belongs_to`) are often expected, whereas `Model <-> Job`, `Model <-> Mailer`, or cross-layer cycles are genuine architectural smells.
-   - Proposal: classify files by Rails layer (`model`, `job`, `mailer`, `controller`, `form`, `component`, `service`, `lib`), downgrade same-layer `model <-> model` cycles to `Info` (or make configurable via `mmm.toml`), and keep cross-layer cycles at `Error`.
-2. **ActiveRecord Model Awareness for `scattered-functionality` (`src/analyzers/macro_layer.rs`)**:
-   - A small 30-line file inheriting from `ApplicationRecord` (with its own DB table) is not a scattered helper fragment. Skip `scattered-functionality` when the file defines an ActiveRecord/ORM model subclass.
-3. **Percentile Complexity Rollup in `Summary` (`src/model.rs`, `src/analyzers/mod.rs`)**:
-   - Surface `cccc-core`-style `median` / `p90` / `p95` / `max` for Cognitive & Cyclomatic complexity in `Summary` JSON so agents can track tail complexity across large repos.
+### Completed (Rails & Ruby Signal-to-Noise Improvements)
+- **Rails Layer-Aware Cycle Weighting & Parent/Child Namespace Exclusion** (`src/analyzers/macro_layer.rs`): Excludes Ruby parent/child namespace pairs (`foo.rb <-> foo/bar.rb`), downgrades same-layer `model <-> model` cycles to `Info`, and keeps cross-layer (`job <-> model`, etc.) cycles at `Error`.
+- **ActiveRecord / ORM & Polymorphic Subclass Awareness for `scattered-functionality`** (`src/analyzers/macro_layer.rs`): Skips ORM/ActiveYaml/Rails framework models and polymorphic strategy/tool subclasses.
+- **Rails Mixin / Namespace / STI Awareness for `unstable-dependency`** (`src/analyzers/macro_layer.rs`): Skips `include`/`extend`/`prepend` concern targets, parent/child namespaces, STI parent->subclass edges, and `config/` bootstrap files.
+- **High-Precision Ruby `ai-slop-stub` Detection** (`src/analyzers/meso.rs`, `src/analyzers/mod.rs`): Uses exact identifier matching for `NotImplementedError`, ignores conditional/early-return defensive guards, and suppresses abstract base methods confirmed via local or cross-file inheritance/mixin analysis.
+- **Scoped Condition Checks** (`src/ruby_prism_adapter.rs`, `src/analyzers/micro.rs`): Models Ruby `BlockNode`/`LambdaNode` as `UKind::Block` so assignments and boolean operators inside blocks do not leak into outer conditions; refines `complex-boolean-condition` to distinguish unparenthesized mixed precedence from explicitly grouped 2-op conditions.
+- **Percentile Complexity Rollup & Severity Exit Gate** (`src/model.rs`, `src/analyzers/mod.rs`, `src/main.rs`, `src/output.rs`): Adds `summary.complexity` (`median`/`p90`/`p95`/`max` for Cognitive & Cyclomatic) and `--fail-on <severity>` (`fail_on` in `mmm.toml`).
+- **Clippy Cleanup**: Zero warnings under `cargo clippy --all-targets -- -D warnings`.
 
-### P2 — Multi-Language `cccc-*` Parity & Distribution
-4. **Delegate Non-Ruby Complexity to `cccc-es` / `cccc-py` / `cccc-rs`**:
+### P1 — Multi-Language `cccc-*` Parity & Distribution
+1. **Delegate Non-Ruby Complexity to `cccc-es` / `cccc-py` / `cccc-rs`**:
    - Mirror the Ruby `cccc-rb` Option 2 pattern for TS/JS (`cccc-es` / `oxc`), Python (`cccc-py`), and Rust (`cccc-rs` / `syn`) so every supported language shares `cccc-core`'s exact scoring.
-5. **MCP Server Mode (`mmm mcp`)**:
+2. **MCP Server Mode (`mmm mcp`)**:
    - Expose `check`, `snapshot`, `verify`, and `schema` over stdio MCP so MCP-native clients can invoke `mmm` without shell escaping.
-6. **Distribution Polishing**:
+3. **CI Clippy Gate & Distribution Polishing**:
+   - Enable `cargo clippy --all-targets -- -D warnings` in `.github/workflows/ci.yml`.
    - Add `x86_64-apple-darwin` release target if Intel Mac support is needed.
    - Optionally publish `mmm-cli` to crates.io (`cargo publish`) once CLI flags/JSON schema stabilize (note: crates.io versions cannot be deleted after publishing, only yanked).
    - Optionally add a Homebrew Formula (`ohbarye/homebrew-tap`) or document `mise use github:ohbarye/mmm` after cutting `v0.1.0`.
-
-### P3 — Hygiene
-7. **Clippy Cleanup**:
-   - Rust 2024 edition clippy suggests collapsing nested `if`/`if let` chains (`collapsible_if`). Once cleaned up, enable `cargo clippy --all-targets -- -D warnings` in `.github/workflows/ci.yml`.
 
 ---
 

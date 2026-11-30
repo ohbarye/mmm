@@ -45,16 +45,14 @@ fn walk<'a>(
         if !matches_kind(node, &rule.node_kind) {
             continue;
         }
-        if let Some(inside_kind) = &rule.inside {
-            if !ancestors.iter().any(|a| matches_kind(a, inside_kind)) {
+        if let Some(inside_kind) = &rule.inside
+            && !ancestors.iter().any(|a| matches_kind(a, inside_kind)) {
                 continue;
             }
-        }
-        if let Some(has_kind) = &rule.has {
-            if !has_descendant(node, has_kind) {
+        if let Some(has_kind) = &rule.has
+            && !has_descendant(node, has_kind) {
                 continue;
             }
-        }
         if let Some(pat) = &rule.pattern {
             let slice = &file.source[node.span.start_byte..node.span.end_byte.min(file.source.len())];
             if !slice.contains(pat.as_str()) {

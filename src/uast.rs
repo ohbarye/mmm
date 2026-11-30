@@ -27,11 +27,10 @@ impl SourceLang {
     ];
 
     pub fn from_path(path: &Path) -> Option<Self> {
-        if let Some(fname) = path.file_name().and_then(|s| s.to_str()) {
-            if matches!(fname, "Rakefile" | "Gemfile") {
+        if let Some(fname) = path.file_name().and_then(|s| s.to_str())
+            && matches!(fname, "Rakefile" | "Gemfile") {
                 return Some(Self::Ruby);
             }
-        }
         let ext = path.extension()?.to_str()?.to_ascii_lowercase();
         match ext.as_str() {
             "rb" | "rake" | "gemspec" => Some(Self::Ruby),
@@ -205,6 +204,16 @@ pub struct UFile {
     pub cccc_metrics: HashMap<(usize, String), (usize, usize)>,
     /// Line-level fallback map from `cccc-rb` for singleton/renamed method lookups
     pub cccc_line_metrics: HashMap<usize, (usize, usize)>,
+    /// Canonical type/module paths defined in this file (e.g. Zeitwerk paths for Ruby).
+    pub defined_types: Vec<String>,
+    /// Raw superclass names inherited by classes in this file (e.g. `ApplicationRecord`, `BaseRule`).
+    pub superclasses: Vec<String>,
+    /// Import specifiers arising from class inheritance (`class Sub < Super`).
+    pub superclass_imports: Vec<String>,
+    /// Import specifiers arising from mixin inclusion (`include` / `extend` / `prepend`).
+    pub mixin_imports: Vec<String>,
+    /// True when the file defines one or more modules and no classes (e.g. Ruby concerns/mixins).
+    pub is_module_only: bool,
 }
 
 pub fn parse_file(rel_path: String, abs_path: String, lang: SourceLang, source: String) -> Result<UFile, String> {
@@ -260,6 +269,11 @@ pub fn parse_file(rel_path: String, abs_path: String, lang: SourceLang, source: 
         suppressions,
         cccc_metrics: HashMap::new(),
         cccc_line_metrics: HashMap::new(),
+        defined_types: Vec::new(),
+        superclasses: Vec::new(),
+        superclass_imports: Vec::new(),
+        mixin_imports: Vec::new(),
+        is_module_only: false,
     })
 }
 
@@ -303,14 +317,13 @@ fn collect_error_lines(node: Node, lang: SourceLang, src: &[u8], out: &mut Vec<u
     if node.is_error() || node.is_missing() {
         // Known tree-sitter-ruby 0.23 limitation: valid Ruby 3.1+ multiline anonymous block forwarding (`&`)
         // on its own line inside argument_list (e.g. `foo(\n  a: 1,\n  &\n)`) produces a spurious ERROR("&").
-        if lang == SourceLang::Ruby && node.is_error() {
-            if let Ok(txt) = node.utf8_text(src) {
+        if lang == SourceLang::Ruby && node.is_error()
+            && let Ok(txt) = node.utf8_text(src) {
                 let t = txt.trim().trim_matches(',');
                 if t == "&" {
                     return;
                 }
             }
-        }
         out.push(node.start_position().row + 1);
     }
     let mut cursor = node.walk();
@@ -339,14 +352,13 @@ fn map_node(
 
     let kind = classify_kind(lang, &raw_kind, node, src);
 
-    if kind == UKind::Comment {
-        if let Ok(text) = node.utf8_text(src) {
+    if kind == UKind::Comment
+        && let Ok(text) = node.utf8_text(src) {
             comments.push(UComment {
                 text: text.to_string(),
                 line: span.start_line,
             });
         }
-    }
 
     if kind == UKind::ImportDecl {
         extract_import_specifiers(lang, node, src, span.start_line, imports);
@@ -378,8 +390,8 @@ fn map_node(
     for i in 0..child_count {
         if let Some(child) = node.child(i) {
             if !child.is_named() {
-                if let Ok(tok) = child.utf8_text(src) {
-                    if matches!(
+                if let Ok(tok) = child.utf8_text(src)
+                    && matches!(
                         tok,
                         "&&" | "||" | "and" | "or" | "!" | "not" | "==" | "!=" | "===" | "!=="
                     ) {
@@ -397,7 +409,6 @@ fn map_node(
                             children: Vec::new(),
                         });
                     }
-                }
                 continue;
             }
             let child_field = node.field_name_for_child(i as u32).map(str::to_string);
@@ -476,13 +487,11 @@ fn classify_kind(lang: SourceLang, raw: &str, node: Node, src: &[u8]) -> UKind {
         "ternary_expression" | "conditional_expression" | "conditional" => UKind::TernaryExpr,
         "boolean_operator" => UKind::BinaryBoolExpr,
         "binary_expression" | "binary" => {
-            if let Some(op) = node.child_by_field_name("operator") {
-                if let Ok(t) = op.utf8_text(src) {
-                    if matches!(t, "&&" | "||" | "and" | "or") {
+            if let Some(op) = node.child_by_field_name("operator")
+                && let Ok(t) = op.utf8_text(src)
+                    && matches!(t, "&&" | "||" | "and" | "or") {
                         return UKind::BinaryBoolExpr;
                     }
-                }
-            }
             UKind::Other
         }
         "assignment_expression"
@@ -526,27 +535,21 @@ fn extract_function_name(lang: SourceLang, node: Node, src: &[u8]) -> Option<Str
         return Some(format!("{obj}.{name}"));
     }
 
-    if let Some(name_node) = node.child_by_field_name("name") {
-        if let Ok(text) = name_node.utf8_text(src) {
+    if let Some(name_node) = node.child_by_field_name("name")
+        && let Ok(text) = name_node.utf8_text(src) {
             return Some(text.to_string());
         }
-    }
 
-    if matches!(lang, SourceLang::TypeScript | SourceLang::Tsx | SourceLang::JavaScript) {
-        if let Some(parent) = node.parent() {
-            if matches!(parent.kind(), "variable_declarator" | "pair" | "assignment_expression") {
-                if let Some(name_node) = parent
+    if matches!(lang, SourceLang::TypeScript | SourceLang::Tsx | SourceLang::JavaScript)
+        && let Some(parent) = node.parent()
+            && matches!(parent.kind(), "variable_declarator" | "pair" | "assignment_expression")
+                && let Some(name_node) = parent
                     .child_by_field_name("name")
                     .or_else(|| parent.child_by_field_name("key"))
                     .or_else(|| parent.child_by_field_name("left"))
-                {
-                    if let Ok(text) = name_node.utf8_text(src) {
+                    && let Ok(text) = name_node.utf8_text(src) {
                         return Some(text.to_string());
                     }
-                }
-            }
-        }
-    }
     Some(format!("<anonymous@{}>", node.start_position().row + 1))
 }
 
@@ -603,8 +606,8 @@ fn extract_ruby_call_imports(node: Node, src: &[u8], line: usize, out: &mut Vec<
         if let Some(args) = node.child_by_field_name("arguments") {
             let mut cursor = args.walk();
             for child in args.named_children(&mut cursor) {
-                if matches!(child.kind(), "constant" | "scope_resolution") {
-                    if let Ok(raw) = child.utf8_text(src) {
+                if matches!(child.kind(), "constant" | "scope_resolution")
+                    && let Ok(raw) = child.utf8_text(src) {
                         let snake = ruby_const_to_path(raw.trim());
                         if !snake.is_empty() {
                             out.push(UImport {
@@ -613,7 +616,6 @@ fn extract_ruby_call_imports(node: Node, src: &[u8], line: usize, out: &mut Vec<
                             });
                         }
                     }
-                }
             }
         }
     }
@@ -652,8 +654,8 @@ fn extract_import_specifiers(lang: SourceLang, node: Node, src: &[u8], line: usi
     match lang {
         SourceLang::Ruby => {}
         SourceLang::TypeScript | SourceLang::Tsx | SourceLang::JavaScript => {
-            if let Some(source_node) = node.child_by_field_name("source") {
-                if let Ok(raw) = source_node.utf8_text(src) {
+            if let Some(source_node) = node.child_by_field_name("source")
+                && let Ok(raw) = source_node.utf8_text(src) {
                     let trimmed = raw.trim_matches(|c| c == '\'' || c == '"' || c == '`');
                     if !trimmed.is_empty() {
                         out.push(UImport {
@@ -662,7 +664,6 @@ fn extract_import_specifiers(lang: SourceLang, node: Node, src: &[u8], line: usi
                         });
                     }
                 }
-            }
         }
         SourceLang::Python => {
             if let Some(module_node) = node.child_by_field_name("module_name") {

@@ -1,9 +1,9 @@
-use clap::{Parser, Subcommand, ValueEnum};
+use clap::{Args, Parser, Subcommand, ValueEnum};
 use mmm::analyzers::{run_analysis, AnalysisOptions};
 use mmm::config::discover_and_load;
 use mmm::git::collect_diff_scope;
 use mmm::model::{
-    BaselineSnapshot, CheckReport, Layer, NextAction, Pagination, ParamSpec, ScoreDelta,
+    BaselineSnapshot, CheckReport, Layer, NextAction, Pagination, ParamSpec, ScoreDelta, Severity,
     VerifyCommandResult, VerifyReport,
 };
 use mmm::output::{
@@ -57,118 +57,144 @@ impl From<LayerArg> for Layer {
     }
 }
 
+#[derive(Copy, Clone, Debug, PartialEq, Eq, ValueEnum)]
+enum SeverityArg {
+    Info,
+    Warning,
+    Error,
+    Critical,
+}
+
+impl From<SeverityArg> for Severity {
+    fn from(v: SeverityArg) -> Self {
+        match v {
+            SeverityArg::Info => Severity::Info,
+            SeverityArg::Warning => Severity::Warning,
+            SeverityArg::Error => Severity::Error,
+            SeverityArg::Critical => Severity::Critical,
+        }
+    }
+}
+
+#[derive(Args, Debug)]
+struct CheckCliArgs {
+    /// Target directory or source file
+    #[arg(default_value = ".")]
+    path: PathBuf,
+
+    /// Restrict analysis to specific languages (comma-separated: ruby,rb,ts,js,py,rs)
+    #[arg(long, value_delimiter = ',')]
+    lang: Vec<String>,
+
+    /// Exclude specific languages (comma-separated)
+    #[arg(long, value_delimiter = ',')]
+    exclude_lang: Vec<String>,
+
+    /// Exclude files matching glob pattern (repeatable, e.g. --exclude "spec/**")
+    #[arg(long)]
+    exclude: Vec<String>,
+
+    /// Include test/spec/migration/seed files (excluded by default to focus on production debt)
+    #[arg(long, default_value_t = false)]
+    include_tests: bool,
+
+    /// Intentionally isolated boundary glob (repeatable, e.g. --boundary "app/**/billing/**" --boundary "app/**/shipping/**")
+    #[arg(long)]
+    boundary: Vec<String>,
+
+    /// Use explicit mmm.toml config file instead of auto-discovering
+    #[arg(long)]
+    config: Option<PathBuf>,
+
+    /// Ignore mmm.toml / .mmm.toml config files
+    #[arg(long, default_value_t = false)]
+    no_config: bool,
+
+    /// Restrict findings to git diff (working tree if no value given, or git ref like HEAD~1 / main)
+    #[arg(long, num_args = 0..=1, default_missing_value = "")]
+    diff: Option<String>,
+
+    /// Maximum findings per page (context-window protection)
+    #[arg(long, default_value_t = 20)]
+    limit: usize,
+
+    /// Pagination offset
+    #[arg(long, default_value_t = 0)]
+    offset: usize,
+
+    /// Filter findings by relative file substring
+    #[arg(long)]
+    file: Option<String>,
+
+    /// Filter findings by function/symbol substring
+    #[arg(long)]
+    symbol: Option<String>,
+
+    /// Filter findings by diagnostic layer
+    #[arg(long, value_enum)]
+    layer: Option<LayerArg>,
+
+    /// Surrounding lines of source context to attach to each finding
+    #[arg(short = 'C', long, default_value_t = 0)]
+    context: usize,
+
+    /// Output format (JSON is the Agent-First default)
+    #[arg(long, value_enum, default_value_t = OutputFormat::Json)]
+    format: OutputFormat,
+
+    /// Emit compact single-line JSON (lowest token overhead)
+    #[arg(long, default_value_t = false)]
+    compact: bool,
+
+    /// Shorthand for --format human
+    #[arg(long, default_value_t = false)]
+    human: bool,
+
+    /// Fail loudly (exit code 2) if overall_debt exceeds this threshold
+    #[arg(long)]
+    max_score: Option<f64>,
+
+    /// Fail loudly (exit code 2) if any finding in scope meets or exceeds this severity
+    #[arg(long, value_enum)]
+    fail_on: Option<SeverityArg>,
+
+    /// Set cognitive complexity threshold and fail loudly (exit 2) if any function exceeds it (cccc-style)
+    #[arg(long)]
+    max_cognitive: Option<usize>,
+
+    /// Set cyclomatic complexity threshold and fail loudly (exit 2) if any function exceeds it (cccc-style)
+    #[arg(long)]
+    max_cyclomatic: Option<usize>,
+
+    /// Include top-N most cognitively complex functions across files (cccc-style)
+    #[arg(long)]
+    top_cognitive: Option<usize>,
+
+    /// Include top-N most cyclomatically complex functions across files (cccc-style)
+    #[arg(long)]
+    top_cyclomatic: Option<usize>,
+
+    /// Enable content-hash parse cache (.mmm/cache.json) for faster repeat scans
+    #[arg(long, default_value_t = false)]
+    cache: bool,
+
+    /// Disable cache even when enabled in mmm.toml
+    #[arg(long, default_value_t = false)]
+    no_cache: bool,
+
+    /// Number of parallel worker threads (default: logical CPU count)
+    #[arg(short = 'j', long)]
+    jobs: Option<usize>,
+
+    /// Disable Git co-change and churn history analysis
+    #[arg(long, default_value_t = false)]
+    no_git: bool,
+}
+
 #[derive(Subcommand, Debug)]
 enum Commands {
     /// Analyze target directory or file across Micro, Meso, Macro (Modular Mirage), and custom AST rules
-    Check {
-        /// Target directory or source file
-        #[arg(default_value = ".")]
-        path: PathBuf,
-
-        /// Restrict analysis to specific languages (comma-separated: ruby,rb,ts,js,py,rs)
-        #[arg(long, value_delimiter = ',')]
-        lang: Vec<String>,
-
-        /// Exclude specific languages (comma-separated)
-        #[arg(long, value_delimiter = ',')]
-        exclude_lang: Vec<String>,
-
-        /// Exclude files matching glob pattern (repeatable, e.g. --exclude "spec/**")
-        #[arg(long)]
-        exclude: Vec<String>,
-
-        /// Include test/spec/migration/seed files (excluded by default to focus on production debt)
-        #[arg(long, default_value_t = false)]
-        include_tests: bool,
-
-        /// Intentionally isolated boundary glob (repeatable, e.g. --boundary "app/**/billing/**" --boundary "app/**/shipping/**")
-        #[arg(long)]
-        boundary: Vec<String>,
-
-        /// Use explicit mmm.toml config file instead of auto-discovering
-        #[arg(long)]
-        config: Option<PathBuf>,
-
-        /// Ignore mmm.toml / .mmm.toml config files
-        #[arg(long, default_value_t = false)]
-        no_config: bool,
-
-        /// Restrict findings to git diff (working tree if no value given, or git ref like HEAD~1 / main)
-        #[arg(long, num_args = 0..=1, default_missing_value = "")]
-        diff: Option<String>,
-
-        /// Maximum findings per page (context-window protection)
-        #[arg(long, default_value_t = 20)]
-        limit: usize,
-
-        /// Pagination offset
-        #[arg(long, default_value_t = 0)]
-        offset: usize,
-
-        /// Filter findings by relative file substring
-        #[arg(long)]
-        file: Option<String>,
-
-        /// Filter findings by function/symbol substring
-        #[arg(long)]
-        symbol: Option<String>,
-
-        /// Filter findings by diagnostic layer
-        #[arg(long, value_enum)]
-        layer: Option<LayerArg>,
-
-        /// Surrounding lines of source context to attach to each finding
-        #[arg(short = 'C', long, default_value_t = 0)]
-        context: usize,
-
-        /// Output format (JSON is the Agent-First default)
-        #[arg(long, value_enum, default_value_t = OutputFormat::Json)]
-        format: OutputFormat,
-
-        /// Emit compact single-line JSON (lowest token overhead)
-        #[arg(long, default_value_t = false)]
-        compact: bool,
-
-        /// Shorthand for --format human
-        #[arg(long, default_value_t = false)]
-        human: bool,
-
-        /// Fail loudly (exit code 2) if overall_debt exceeds this threshold
-        #[arg(long)]
-        max_score: Option<f64>,
-
-        /// Set cognitive complexity threshold and fail loudly (exit 2) if any function exceeds it (cccc-style)
-        #[arg(long)]
-        max_cognitive: Option<usize>,
-
-        /// Set cyclomatic complexity threshold and fail loudly (exit 2) if any function exceeds it (cccc-style)
-        #[arg(long)]
-        max_cyclomatic: Option<usize>,
-
-        /// Include top-N most cognitively complex functions across files (cccc-style)
-        #[arg(long)]
-        top_cognitive: Option<usize>,
-
-        /// Include top-N most cyclomatically complex functions across files (cccc-style)
-        #[arg(long)]
-        top_cyclomatic: Option<usize>,
-
-        /// Enable content-hash parse cache (.mmm/cache.json) for faster repeat scans
-        #[arg(long, default_value_t = false)]
-        cache: bool,
-
-        /// Disable cache even when enabled in mmm.toml
-        #[arg(long, default_value_t = false)]
-        no_cache: bool,
-
-        /// Number of parallel worker threads (default: logical CPU count)
-        #[arg(short = 'j', long)]
-        jobs: Option<usize>,
-
-        /// Disable Git co-change and churn history analysis
-        #[arg(long, default_value_t = false)]
-        no_git: bool,
-    },
+    Check(Box<CheckCliArgs>),
 
     /// Capture a baseline snapshot (.mmm/baseline.json) prior to autonomous refactoring
     Snapshot {
@@ -234,61 +260,34 @@ enum Commands {
 fn main() -> ExitCode {
     let cli = Cli::parse();
     match cli.command {
-        Commands::Check {
-            path,
-            lang,
-            exclude_lang,
-            exclude,
-            include_tests,
-            boundary,
-            config,
-            no_config,
-            diff,
-            limit,
-            offset,
-            file,
-            symbol,
-            layer,
-            context,
-            format,
-            compact,
-            human,
-            max_score,
-            max_cognitive,
-            max_cyclomatic,
-            top_cognitive,
-            top_cyclomatic,
-            cache,
-            no_cache,
-            jobs,
-            no_git,
-        } => run_check(CheckArgs {
-            path,
-            lang,
-            exclude_lang,
-            exclude,
-            include_tests,
-            boundary,
-            config,
-            no_config,
-            diff,
-            limit,
-            offset,
-            file,
-            symbol,
-            layer: layer.map(Into::into),
-            context,
-            format: if human { OutputFormat::Human } else { format },
-            compact,
-            max_score,
-            max_cognitive,
-            max_cyclomatic,
-            top_cognitive,
-            top_cyclomatic,
-            cache,
-            no_cache,
-            jobs,
-            use_git: !no_git,
+        Commands::Check(c) => run_check(CheckArgs {
+            path: c.path,
+            lang: c.lang,
+            exclude_lang: c.exclude_lang,
+            exclude: c.exclude,
+            include_tests: c.include_tests,
+            boundary: c.boundary,
+            config: c.config,
+            no_config: c.no_config,
+            diff: c.diff,
+            limit: c.limit,
+            offset: c.offset,
+            file: c.file,
+            symbol: c.symbol,
+            layer: c.layer.map(Into::into),
+            context: c.context,
+            format: if c.human { OutputFormat::Human } else { c.format },
+            compact: c.compact,
+            max_score: c.max_score,
+            fail_on: c.fail_on.map(Into::into),
+            max_cognitive: c.max_cognitive,
+            max_cyclomatic: c.max_cyclomatic,
+            top_cognitive: c.top_cognitive,
+            top_cyclomatic: c.top_cyclomatic,
+            cache: c.cache,
+            no_cache: c.no_cache,
+            jobs: c.jobs,
+            use_git: !c.no_git,
         }),
         Commands::Snapshot {
             path,
@@ -339,6 +338,7 @@ struct CheckArgs {
     format: OutputFormat,
     compact: bool,
     max_score: Option<f64>,
+    fail_on: Option<Severity>,
     max_cognitive: Option<usize>,
     max_cyclomatic: Option<usize>,
     top_cognitive: Option<usize>,
@@ -386,6 +386,7 @@ fn run_check(args: CheckArgs) -> ExitCode {
         cfg.thresholds.max_cyclomatic = mcy;
     }
     let effective_max_score = args.max_score.or(cfg.thresholds.max_score);
+    let effective_fail_on = args.fail_on.or(cfg.thresholds.fail_on);
 
     let use_cache = (args.cache || cfg.cache) && !args.no_cache;
     let cache_path = if use_cache {
@@ -493,8 +494,19 @@ fn run_check(args: CheckArgs) -> ExitCode {
         .max_cyclomatic
         .map(|max| result.max_cyclomatic_observed > max)
         .unwrap_or(false);
+    let fail_on_count = effective_fail_on
+        .map(|min_sev| {
+            result
+                .filtered_findings
+                .iter()
+                .filter(|f| f.severity.rank() >= min_sev.rank())
+                .count()
+        })
+        .unwrap_or(0);
+    let severity_exceeded = fail_on_count > 0;
     let has_parse_errors = result.summary.parse_errors > 0;
-    let failed_gate = has_parse_errors || score_exceeded || cog_exceeded || cyc_exceeded;
+    let failed_gate =
+        has_parse_errors || score_exceeded || cog_exceeded || cyc_exceeded || severity_exceeded;
 
     let mut log_path = None;
     if failed_gate {
@@ -556,6 +568,11 @@ fn run_check(args: CheckArgs) -> ExitCode {
                 args.max_cyclomatic.unwrap_or(0)
             ));
         }
+        if severity_exceeded {
+            let sev_label = format!("{:?}", effective_fail_on.unwrap_or(Severity::Error))
+                .to_ascii_lowercase();
+            fail_reasons.push(format!("severity>={sev_label} (count={fail_on_count})"));
+        }
         eprintln!(
             "MMM_FAIL: {} | grade={} | findings={} | log={}",
             fail_reasons.join(", "),
@@ -614,14 +631,14 @@ fn run_snapshot(
         base.join(".mmm").join("baseline.json")
     });
 
-    if let Some(parent) = out_path.parent() {
-        if let Err(e) = fs::create_dir_all(parent) {
-            emit_cli_error(
-                &format!("failed to create {}: {e}", parent.display()),
-                "Check permissions.",
-            );
-            return ExitCode::from(1);
-        }
+    if let Some(parent) = out_path.parent()
+        && let Err(e) = fs::create_dir_all(parent)
+    {
+        emit_cli_error(
+            &format!("failed to create {}: {e}", parent.display()),
+            "Check permissions.",
+        );
+        return ExitCode::from(1);
     }
 
     let now_s = SystemTime::now()

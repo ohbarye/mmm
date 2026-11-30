@@ -92,8 +92,10 @@ pub fn analyze_file_meso(file: &UFile, thresholds: &ThresholdConfig) -> Vec<Find
         detect_ast_stubs(
             file,
             &func.name,
+            func.has_control_flow,
             &func.node,
             func.span.start_byte,
+            false,
             &mut seq,
             &mut findings,
         );
@@ -162,11 +164,14 @@ fn count_branches(node: &UNode, root_start_byte: usize) -> usize {
             .sum::<usize>()
 }
 
+#[allow(clippy::too_many_arguments)]
 fn detect_ast_stubs(
     file: &UFile,
     func_name: &str,
+    func_has_control_flow: bool,
     node: &UNode,
     root_start_byte: usize,
+    inside_branch: bool,
     seq: &mut usize,
     findings: &mut Vec<Finding>,
 ) {
@@ -174,50 +179,220 @@ fn detect_ast_stubs(
         return;
     }
 
-    if node.kind == UKind::CallExpr {
-        if let Some(target) = &node.text_snippet {
+    if node.kind == UKind::CallExpr
+        && let Some(target) = &node.text_snippet {
             let t = target.trim();
             if matches!(t, "todo" | "unimplemented" | "NotImplementedError") {
-                push_stub(file, func_name, node, t, seq, findings);
+                push_stub(file, func_name, node, t, false, seq, findings);
                 return;
             }
             // Ruby `raise NotImplementedError` / `fail "not implemented"`
             if matches!(t, "raise" | "fail") {
                 let slice = &file.source[node.span.start_byte..node.span.end_byte.min(file.source.len())];
                 let lower = slice.to_ascii_lowercase();
-                if lower.contains("notimplementederror")
-                    || lower.contains("not implemented")
-                    || lower.contains("todo")
-                {
-                    // In Ruby (which has no `abstract def`), a bare `raise NotImplementedError`
-                    // inside a `base.rb` / `*_base.rb` / `abstract*.rb` template base class is idiomatic OOP, not AI slop.
-                    let is_ruby_abstract_base = is_abstract_base_file(&file.rel_path)
-                        && lower.contains("notimplementederror")
-                        && !lower.contains("todo");
-                    if !is_ruby_abstract_base {
-                        push_stub(file, func_name, node, "ruby_raise_not_implemented", seq, findings);
+                let has_exact_not_impl_err = contains_exact_identifier(slice, "NotImplementedError");
+                let has_todo_word = contains_exact_word_ci(slice, "todo");
+                let has_not_impl_phrase = lower.contains("not implemented");
+                let is_abstract_contract_msg = is_ruby_abstract_contract_message(&lower);
+
+                if has_todo_word {
+                    push_stub(file, func_name, node, "ruby_raise_todo", false, seq, findings);
+                    return;
+                }
+
+                if has_exact_not_impl_err {
+                    // Defensive guards inside branches (`raise NotImplementedError if local?`,
+                    // `case ... else raise NotImplementedError end`) or unreachable fallbacks after
+                    // early-return control flow (`return x if cond; raise NotImplementedError`) are not stubs.
+                    if inside_branch || (func_has_control_flow && !has_not_impl_phrase) {
+                        return;
                     }
+                    // In Ruby (which has no `abstract def`), `raise NotImplementedError` inside a base class,
+                    // concern/module-only mixin, same-file inherited class, or with an explicit subclass-contract
+                    // message is idiomatic OOP.
+                    if is_abstract_base_file(&file.rel_path)
+                        || file.is_module_only
+                        || is_abstract_contract_msg
+                        || has_same_file_subclass(file, root_start_byte)
+                    {
+                        return;
+                    }
+                    // Mark plain `raise NotImplementedError` (without "not implemented" placeholder text)
+                    // as an abstract candidate so cross-file inheritance analysis can suppress it if
+                    // another file actually subclasses or mixes in this file.
+                    let abstract_candidate = !has_not_impl_phrase;
+                    push_stub(
+                        file,
+                        func_name,
+                        node,
+                        "ruby_raise_not_implemented",
+                        abstract_candidate,
+                        seq,
+                        findings,
+                    );
+                    return;
+                }
+
+                if has_not_impl_phrase {
+                    // `raise NoMethodError, 'content is not implemented'` in an abstract base or contract message
+                    if is_abstract_base_file(&file.rel_path)
+                        || file.is_module_only
+                        || is_abstract_contract_msg
+                    {
+                        return;
+                    }
+                    // Custom domain error inside a branch (e.g. `raise CustomNotImplementedError, "Feature not implemented"`)
+                    if inside_branch && raises_custom_error_class(slice) {
+                        return;
+                    }
+                    push_stub(
+                        file,
+                        func_name,
+                        node,
+                        "ruby_raise_not_implemented",
+                        false,
+                        seq,
+                        findings,
+                    );
                     return;
                 }
             }
         }
-    }
 
     if node.raw_kind == "throw_statement" || node.raw_kind == "raise_statement" {
         let slice = &file.source[node.span.start_byte..node.span.end_byte.min(file.source.len())];
         let lower = slice.to_ascii_lowercase();
         if lower.contains("not implemented")
-            || lower.contains("notimplementederror")
-            || lower.contains("todo")
+            || contains_exact_identifier(slice, "NotImplementedError")
+            || contains_exact_word_ci(slice, "todo")
         {
-            push_stub(file, func_name, node, "throw_not_implemented", seq, findings);
+            push_stub(file, func_name, node, "throw_not_implemented", false, seq, findings);
             return;
         }
     }
 
+    let next_branch = inside_branch
+        || matches!(
+            node.kind,
+            UKind::IfStmt | UKind::ElseClause | UKind::MatchArm | UKind::CatchClause | UKind::TernaryExpr
+        );
     for child in &node.children {
-        detect_ast_stubs(file, func_name, child, root_start_byte, seq, findings);
+        detect_ast_stubs(
+            file,
+            func_name,
+            func_has_control_flow,
+            child,
+            root_start_byte,
+            next_branch,
+            seq,
+            findings,
+        );
     }
+}
+
+/// Returns true when the Ruby class enclosing `func_start_byte` is subclassed by another class in the same file
+/// (e.g. `class BaseHandler; def call; raise NotImplementedError; end; end; class ConcreteHandler < BaseHandler`).
+fn has_same_file_subclass(file: &UFile, func_start_byte: usize) -> bool {
+    if file.superclasses.is_empty() {
+        return false;
+    }
+    let Some(enclosing_class) = find_enclosing_class_name(&file.root, func_start_byte) else {
+        return false;
+    };
+    let cls_leaf = enclosing_class
+        .trim()
+        .rsplit("::")
+        .next()
+        .unwrap_or(&enclosing_class);
+    file.superclasses.iter().any(|sup| {
+        let sup_leaf = sup.trim().rsplit("::").next().unwrap_or(sup).trim();
+        sup_leaf == cls_leaf
+    })
+}
+
+fn find_enclosing_class_name(node: &UNode, target_start_byte: usize) -> Option<String> {
+    if target_start_byte < node.span.start_byte || target_start_byte > node.span.end_byte {
+        return None;
+    }
+    let mut best: Option<String> = if node.kind == UKind::ClassDecl && node.raw_kind == "class" {
+        node.text_snippet.clone()
+    } else {
+        None
+    };
+    for child in &node.children {
+        if let Some(inner) = find_enclosing_class_name(child, target_start_byte) {
+            best = Some(inner);
+        }
+    }
+    best
+}
+
+fn contains_exact_identifier(text: &str, ident: &str) -> bool {
+    let bytes = text.as_bytes();
+    let ident_len = ident.len();
+    for (idx, _) in text.match_indices(ident) {
+        let before_ok = idx == 0 || !is_ident_byte(bytes[idx - 1]);
+        let after_idx = idx + ident_len;
+        let after_ok = after_idx >= bytes.len() || !is_ident_byte(bytes[after_idx]);
+        if before_ok && after_ok {
+            return true;
+        }
+    }
+    false
+}
+
+fn contains_exact_word_ci(text: &str, word_lower: &str) -> bool {
+    let lower = text.to_ascii_lowercase();
+    let bytes = lower.as_bytes();
+    let wlen = word_lower.len();
+    for (idx, _) in lower.match_indices(word_lower) {
+        let before_ok = idx == 0 || !is_ident_byte(bytes[idx - 1]);
+        let after_idx = idx + wlen;
+        let after_ok = after_idx >= bytes.len() || !is_ident_byte(bytes[after_idx]);
+        if before_ok && after_ok {
+            return true;
+        }
+    }
+    false
+}
+
+fn is_ident_byte(b: u8) -> bool {
+    b.is_ascii_alphanumeric() || b == b'_'
+}
+
+fn is_ruby_abstract_contract_message(lower: &str) -> bool {
+    lower.contains("must implement")
+        || lower.contains("must be implemented")
+        || lower.contains("subclass")
+        || lower.contains("sub class")
+        || lower.contains("need to implement")
+        || lower.contains("implement #")
+        || lower.contains("is not implemented in class")
+        || lower.contains("override")
+        || lower.contains("do not call")
+}
+
+fn raises_custom_error_class(slice: &str) -> bool {
+    let rest = slice
+        .trim_start()
+        .strip_prefix("raise")
+        .or_else(|| slice.trim_start().strip_prefix("fail"))
+        .unwrap_or("")
+        .trim_start()
+        .trim_start_matches('(')
+        .trim_start();
+    let first_token = rest
+        .split([',', ' ', '\t', '\n', ')'])
+        .next()
+        .unwrap_or("")
+        .trim_start_matches("::");
+    first_token
+        .chars()
+        .next()
+        .is_some_and(|c| c.is_ascii_uppercase())
+        && first_token != "NotImplementedError"
+        && first_token != "RuntimeError"
+        && first_token != "StandardError"
 }
 
 fn is_abstract_base_file(rel_path: &str) -> bool {
@@ -226,11 +401,19 @@ fn is_abstract_base_file(rel_path: &str) -> bool {
         .file_name()
         .and_then(|s| s.to_str())
         .unwrap_or("");
+    if fname.ends_with("_spec.rb") || fname.ends_with("_test.rb") {
+        return false;
+    }
     fname == "base.rb"
         || fname.ends_with("_base.rb")
         || fname.starts_with("base_")
+        || fname.ends_with("_base_job.rb")
+        || fname.ends_with("_base_controller.rb")
+        || fname.ends_with("_base_mailer.rb")
+        || fname.starts_with("application_")
         || fname.contains("abstract")
         || lower.contains("/base/")
+        || lower.contains("/concerns/")
 }
 
 fn push_stub(
@@ -238,12 +421,16 @@ fn push_stub(
     func_name: &str,
     node: &UNode,
     stub_kind: &str,
+    abstract_candidate: bool,
     seq: &mut usize,
     findings: &mut Vec<Finding>,
 ) {
     *seq += 1;
     let mut metrics = BTreeMap::new();
     metrics.insert("stub_kind".into(), json!(stub_kind));
+    if abstract_candidate {
+        metrics.insert("abstract_candidate".into(), json!(true));
+    }
     findings.push(Finding {
         id: format!("meso-{}-{}", file.rel_path, *seq),
         rule_id: "ai-slop-stub".into(),

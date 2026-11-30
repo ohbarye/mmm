@@ -58,12 +58,11 @@ pub fn collect_diff_scope(root: &Path, base: Option<&str>) -> Result<DiffScope, 
 
     let mut args = vec!["diff", "--unified=0", "--no-color"];
     let base_ref;
-    if let Some(b) = base {
-        if !b.is_empty() {
+    if let Some(b) = base
+        && !b.is_empty() {
             base_ref = b.to_string();
             args.push(&base_ref);
         }
-    }
 
     let output = Command::new("git")
         .args(&args)
@@ -80,13 +79,12 @@ pub fn collect_diff_scope(root: &Path, base: Option<&str>) -> Result<DiffScope, 
     parse_unified_diff(&stdout, &mut scope);
 
     // Also include untracked files when diffing working tree (base is None)
-    if base.is_none() {
-        if let Ok(untracked) = Command::new("git")
+    if base.is_none()
+        && let Ok(untracked) = Command::new("git")
             .args(["ls-files", "--others", "--exclude-standard"])
             .current_dir(root)
             .output()
-        {
-            if untracked.status.success() {
+            && untracked.status.success() {
                 for line in String::from_utf8_lossy(&untracked.stdout).lines() {
                     let p = line.trim();
                     if !p.is_empty() {
@@ -94,8 +92,6 @@ pub fn collect_diff_scope(root: &Path, base: Option<&str>) -> Result<DiffScope, 
                     }
                 }
             }
-        }
-    }
 
     Ok(scope)
 }
@@ -106,8 +102,8 @@ fn parse_unified_diff(diff_text: &str, scope: &mut DiffScope) {
         if let Some(rest) = line.strip_prefix("+++ b/") {
             current_file = Some(rest.trim().to_string());
             scope.changed_lines.entry(rest.trim().to_string()).or_default();
-        } else if line.starts_with("@@ ") {
-            if let Some(file) = &current_file {
+        } else if line.starts_with("@@ ")
+            && let Some(file) = &current_file {
                 // Parse `@@ -old,cnt +new_start,new_cnt @@`
                 if let Some(plus_part) = line.split('+').nth(1) {
                     let range_part = plus_part.split_whitespace().next().unwrap_or("");
@@ -130,7 +126,6 @@ fn parse_unified_diff(diff_text: &str, scope: &mut DiffScope) {
                     }
                 }
             }
-        }
     }
 }
 
