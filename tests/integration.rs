@@ -23,9 +23,18 @@ fn detects_all_three_layers_and_returns_agent_first_json() {
     let v: serde_json::Value = serde_json::from_slice(&out.stdout).expect("stdout must be valid JSON");
     assert_eq!(v["tool"], "mmm");
     assert!(v["summary"]["files_analyzed"].as_u64().unwrap() >= 6);
-    assert!(v["summary"]["scores"]["micro_cognitive_load"].as_f64().unwrap() > 0.0);
-    assert!(v["summary"]["scores"]["meso_procedural_debt"].as_f64().unwrap() > 0.0);
-    assert!(v["summary"]["scores"]["macro_modular_mirage"].as_f64().unwrap() > 0.0);
+    // Grounded SE/math metrics only: no arbitrary synthetic scores, grades, or impact_score
+    assert!(v["summary"].get("scores").is_none(), "synthetic scores must not exist");
+    assert!(v["summary"].get("grade").is_none(), "arbitrary grade must not exist");
+    assert!(v["summary"]["by_layer"]["micro"].as_u64().unwrap() > 0);
+    assert!(v["summary"]["by_layer"]["meso"].as_u64().unwrap() > 0);
+    assert!(v["summary"]["by_layer"]["macro"].as_u64().unwrap() > 0);
+    assert!(v["summary"]["by_rule"].as_object().unwrap().len() >= 5);
+    assert!(v["summary"]["function_metrics"]["cognitive_complexity"]["max"].as_u64().unwrap() > 0);
+    assert!(v["summary"]["function_metrics"]["cyclomatic_complexity"]["max"].as_u64().unwrap() > 0);
+    assert!(v["summary"]["graph_metrics"]["dependency_cycles"].as_u64().unwrap() >= 1);
+    assert!(v["summary"]["graph_metrics"]["clone_clusters"].as_u64().unwrap() >= 1);
+    assert!(v["findings"][0].get("impact_score").is_none(), "impact_score must not exist");
 
     // Pagination must cap returned items to 5 while reporting total > 5
     assert_eq!(v["pagination"]["returned"].as_u64().unwrap(), 5);
@@ -69,7 +78,7 @@ fn syntax_error_is_never_scored_as_clean() {
     assert_eq!(out.status.code(), Some(2));
     let v: serde_json::Value = serde_json::from_slice(&out.stdout).unwrap();
     assert_eq!(v["summary"]["parse_errors"], 1);
-    assert!(v["summary"]["grade"].as_str().unwrap().contains("SYNTAX_ERROR"));
+    assert_eq!(v["summary"]["status"], "syntax_error");
     let stderr = String::from_utf8_lossy(&out.stderr);
     assert!(stderr.contains("MMM_FAIL:"));
 }
@@ -169,7 +178,7 @@ fn git_diff_and_cochange_and_verify_retention_gate() {
     let snap = run_mmm(&["snapshot", root.to_str().unwrap()]);
     assert!(snap.status.success());
 
-    // Introduce a diff with nested ternary & complex boolean -> verify --diff computes verification_tax
+    // Introduce a diff with nested ternary & complex boolean -> verify --diff populates summary.diff counts
     fs::write(
         root.join("alpha.ts"),
         "export function a(x: number, y: boolean, z: boolean) {\n  if (x > 0 && !y || z && x < 10) return x > 5 ? (y ? 1 : 2) : 3;\n  return 0;\n}\n",
@@ -179,7 +188,7 @@ fn git_diff_and_cochange_and_verify_retention_gate() {
     let diff_out = run_mmm(&["check", root.to_str().unwrap(), "--diff", "-C", "1"]);
     assert!(diff_out.status.success());
     let dv: serde_json::Value = serde_json::from_slice(&diff_out.stdout).unwrap();
-    assert!(dv["summary"]["scores"]["verification_tax"].as_f64().unwrap() > 0.0);
+    assert!(dv["summary"]["diff"]["findings_in_diff"].as_u64().unwrap() > 0);
     assert!(!dv["findings"][0]["context"].as_array().unwrap().is_empty());
 
     // Verify retention gate REJECTS when test command fails
@@ -285,7 +294,10 @@ export function helper(n: number): number {
     assert_eq!(res.status.code(), Some(2));
     let v: serde_json::Value = serde_json::from_slice(&res.stdout).unwrap();
     assert_eq!(v["decision"], "REJECT");
-    assert_eq!(v["modular_mirage_gaming_detected"], true);
+    assert_eq!(v["modular_mirage_regression_detected"], true);
+    assert!(v["delta"]["micro_findings"].as_i64().unwrap() < 0);
+    assert!(v["delta"]["macro_findings"].as_i64().unwrap() > 0);
+    assert!(v["delta"]["dependency_cycles"].as_i64().unwrap() > 0);
     assert_eq!(v["test_gate"]["passed"], true);
 }
 
@@ -783,9 +795,21 @@ end
     let v: serde_json::Value = serde_json::from_slice(&out.stdout).unwrap();
     let findings = v["findings"].as_array().unwrap();
 
-    // Verify percentile complexity rollup exists in summary
-    assert!(v["summary"]["complexity"]["cognitive"]["max"].as_u64().unwrap() >= 1);
-    assert!(v["summary"]["complexity"]["cyclomatic"]["p95"].as_u64().unwrap() >= 1);
+    // Verify grounded function_metrics & graph_metrics rollups exist in summary
+    assert!(
+        v["summary"]["function_metrics"]["cognitive_complexity"]["max"]
+            .as_u64()
+            .unwrap()
+            >= 1
+    );
+    assert!(
+        v["summary"]["function_metrics"]["cyclomatic_complexity"]["p95"]
+            .as_u64()
+            .unwrap()
+            >= 1
+    );
+    assert!(v["summary"]["graph_metrics"]["dependency_cycles"].as_u64().unwrap() >= 2);
+    assert_eq!(v["summary"]["graph_metrics"]["cross_layer_cycles"], 1);
 
     // 1. No assignment-in-condition false positive; complex-boolean-condition ONLY on ambiguous_logic
     assert!(

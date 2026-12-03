@@ -43,9 +43,10 @@ Traditional complexity tools (like `cccc`) excel at single-function metrics, and
 
 - **JSON by default** (ANSI-free); switch to `--compact`, `--human`, `--format simple`, `--format jsonl`, or `--format sarif`
 - **No Pipe Tax**: `--limit 20`, `--offset N`, `--lang`, `--file`, `--symbol`, `--layer`, and `-C <lines>` inline source context
-- **PR / Diff Scope**: `mmm check --diff HEAD~1` computes `verification_tax` on changed hunks while preserving full-repo cross-file context
+- **Grounded Metrics Only (Zero Synthetic Scores/Grades)**: Reports exact finding counts (`by_layer`, `by_severity`, `by_rule`), order-statistic distributions (`sum`/`mean`/`median`/`p90`/`p95`/`max`) of McCabe Cyclomatic Complexity $V(G)$, Campbell/Sonar Cognitive Complexity, nesting depth, and effective lines, plus exact dependency-graph & clone-cluster counts (`internal_edges`, `dependency_cycles`, `cross_layer_cycles`, `sdp_violations`, `clone_clusters`, `cloned_functions`, `cochange_pairs`)
+- **PR / Diff Scope**: `mmm check --diff HEAD~1` restricts findings to changed hunks and populates exact `summary.diff` counts while preserving full-repo cross-file context
 - **HATEOAS `next_actions`**: Every JSON response includes contextual next commands with typed parameters
-- **Retention Gate (`mmm verify --verify-cmd`)**: Executes your test suite, compares against `.mmm/baseline.json`, and **rejects both test failures and Modular Mirage score gaming** (e.g., lowering local Micro/Meso debt by worsening Macro debt)
+- **Retention Gate (`mmm verify --verify-cmd`)**: Executes your test suite, compares exact metric and finding count deltas against `.mmm/baseline.json`, and **rejects test failures, regressions, and local-for-macro Modular Mirage trade-offs**
 - **Read-Only `check`**: `mmm check` never writes into the target repository
 - **Parallel + Cached**: Rayon multi-threading (`-j`) + content-hash parse cache (`--cache`)
 - **Project Config & Custom AST Rules**: Auto-discovers `mmm.toml` / `.mmm.toml` with `[thresholds]`, `[rules]` severity overrides (`off|info|warning|error|critical`), `isolated_boundaries`, and `ast-grep`-style `[[custom_rules]]` (`node_kind`, `inside`, `has`, `pattern`)
@@ -93,7 +94,7 @@ mmm check /path/to/rails-app --lang ruby \
   --boundary "app/**/shipping/**" \
   --layer macro --human
 
-# PR / diff-only Verification Tax with inline source context
+# PR / diff-only scope with inline source context
 mmm check . --diff HEAD~1 -C 2
 
 # Autonomous AI refactoring loop with Retention Gate

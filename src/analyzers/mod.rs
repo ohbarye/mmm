@@ -7,8 +7,8 @@ use crate::cache::{hash_str, AnalysisCache, CachedFileAnalysis, CachedFunctionCl
 use crate::config::MmmConfig;
 use crate::git::{collect_git_history, DiffScope};
 use crate::model::{
-    ComplexityDistribution, ComplexitySummary, ContextLine, Finding, FunctionMetrics, Layer,
-    LayerScores, Location, Severity, Summary,
+    ContextLine, DiffSummary, Distribution, Finding, FunctionMetrics, FunctionMetricsSummary,
+    GraphMetricsSummary, Layer, Location, Severity, Summary,
 };
 use crate::uast::{parse_file, SourceLang};
 use globset::{Glob, GlobSet, GlobSetBuilder};
@@ -182,7 +182,6 @@ pub fn run_analysis(target: &Path, opts: &AnalysisOptions) -> Result<AnalysisRes
                 rule_id: "parse-error".into(),
                 layer: Layer::Syntax,
                 severity: Severity::Critical,
-                impact_score: Severity::Critical.weight() + 5.0,
                 message: format!(
                     "Parser ({}) detected syntax errors in '{}' (lines {:?}); refusing to score as clean code.",
                     if uf.lang == SourceLang::Ruby { "ruby-prism" } else { "tree-sitter" },
@@ -309,13 +308,14 @@ pub fn run_analysis(target: &Path, opts: &AnalysisOptions) -> Result<AnalysisRes
     } else {
         None
     };
-    raw_findings.extend(macro_layer::analyze_macro(
+    let (macro_findings, internal_edges) = macro_layer::analyze_macro(
         &analyzed_files,
         &opts.config.thresholds,
         &opts.config.isolated_boundaries,
         git_signals.as_ref(),
         &inheritance,
-    ));
+    );
+    raw_findings.extend(macro_findings);
 
     // Apply ast-grep-style inline suppressions (`mmm-ignore`) and `[rules]` severity overrides
     let mut suppressed_findings = 0usize;
@@ -327,18 +327,15 @@ pub fn run_analysis(target: &Path, opts: &AnalysisOptions) -> Result<AnalysisRes
                 && supps
                     .iter()
                     .any(|s| s.matches(f.location.start_line, &f.rule_id))
-                {
-                    suppressed_findings += 1;
-                    continue;
-                }
+            {
+                suppressed_findings += 1;
+                continue;
+            }
             let Some(eff_sev) = opts.config.resolve_rule_severity(&f.rule_id, f.severity) else {
                 suppressed_findings += 1;
                 continue;
             };
-            if eff_sev != f.severity {
-                f.impact_score = (f.impact_score - f.severity.weight() + eff_sev.weight()).max(0.5);
-                f.severity = eff_sev;
-            }
+            f.severity = eff_sev;
         }
         all_findings.push(f);
     }
@@ -361,8 +358,8 @@ pub fn run_analysis(target: &Path, opts: &AnalysisOptions) -> Result<AnalysisRes
             .cmp(&a.in_diff)
             .then_with(|| b.severity.rank().cmp(&a.severity.rank()))
             .then_with(|| {
-                b.impact_score
-                    .partial_cmp(&a.impact_score)
+                primary_metric_sort_key(b)
+                    .partial_cmp(&primary_metric_sort_key(a))
                     .unwrap_or(std::cmp::Ordering::Equal)
             })
             .then_with(|| a.location.file.cmp(&b.location.file))
@@ -377,7 +374,7 @@ pub fn run_analysis(target: &Path, opts: &AnalysisOptions) -> Result<AnalysisRes
         }
     }
 
-    let scores = compute_scores(&all_findings, analyzed_files.len().max(1), opts.diff_scope.is_some());
+    let graph_metrics = compute_graph_metrics(&all_findings, internal_edges);
 
     let filtered_findings: Vec<Finding> = all_findings
         .iter()
@@ -386,9 +383,10 @@ pub fn run_analysis(target: &Path, opts: &AnalysisOptions) -> Result<AnalysisRes
                 return false;
             }
             if let Some(layer) = opts.filter_layer
-                && f.layer != layer {
-                    return false;
-                }
+                && f.layer != layer
+            {
+                return false;
+            }
             if let Some(file_pat) = &opts.filter_file {
                 let main_match = f.location.file.contains(file_pat.as_str());
                 let rel_match = f
@@ -415,9 +413,9 @@ pub fn run_analysis(target: &Path, opts: &AnalysisOptions) -> Result<AnalysisRes
         .cloned()
         .collect();
 
-    let complexity = compute_complexity_summary(&all_fn_metrics);
-    let max_cognitive_observed = complexity.cognitive.max;
-    let max_cyclomatic_observed = complexity.cyclomatic.max;
+    let function_metrics = compute_function_metrics_summary(&all_fn_metrics);
+    let max_cognitive_observed = function_metrics.cognitive_complexity.max;
+    let max_cyclomatic_observed = function_metrics.cyclomatic_complexity.max;
 
     // cccc-style cross-file top function ranking
     let top_functions = if let Some(n) = opts.top_cognitive {
@@ -446,26 +444,37 @@ pub fn run_analysis(target: &Path, opts: &AnalysisOptions) -> Result<AnalysisRes
 
     let mut by_layer: BTreeMap<String, usize> = BTreeMap::new();
     let mut by_severity: BTreeMap<String, usize> = BTreeMap::new();
+    let mut by_rule: BTreeMap<String, usize> = BTreeMap::new();
     for f in &filtered_findings {
         *by_layer.entry(f.layer.as_str().to_string()).or_insert(0) += 1;
         let sev_key = format!("{:?}", f.severity).to_ascii_lowercase();
         *by_severity.entry(sev_key).or_insert(0) += 1;
+        *by_rule.entry(f.rule_id.clone()).or_insert(0) += 1;
     }
 
-    let grade = if parse_errors > 0 {
-        "F (SYNTAX_ERROR)".to_string()
-    } else if scores.overall_debt <= 15.0 {
-        "GOLD".to_string()
-    } else if scores.overall_debt <= 35.0 {
-        "GOOD".to_string()
-    } else if scores.overall_debt <= 60.0 {
-        "MIRAGE_RISK".to_string()
+    let diff_summary = if opts.diff_scope.is_some() {
+        let mut d_layer: BTreeMap<String, usize> = BTreeMap::new();
+        let mut d_sev: BTreeMap<String, usize> = BTreeMap::new();
+        let mut d_count = 0usize;
+        for f in &all_findings {
+            if f.in_diff {
+                d_count += 1;
+                *d_layer.entry(f.layer.as_str().to_string()).or_insert(0) += 1;
+                let sev_key = format!("{:?}", f.severity).to_ascii_lowercase();
+                *d_sev.entry(sev_key).or_insert(0) += 1;
+            }
+        }
+        Some(DiffSummary {
+            findings_in_diff: d_count,
+            by_layer: d_layer,
+            by_severity: d_sev,
+        })
     } else {
-        "HIGH_DEBT".to_string()
+        None
     };
 
     let status = if parse_errors > 0 {
-        "error"
+        "syntax_error"
     } else if filtered_findings.is_empty() {
         "clean"
     } else {
@@ -482,9 +491,10 @@ pub fn run_analysis(target: &Path, opts: &AnalysisOptions) -> Result<AnalysisRes
         total_findings: filtered_findings.len(),
         by_layer,
         by_severity,
-        complexity,
-        scores,
-        grade,
+        by_rule,
+        function_metrics,
+        graph_metrics,
+        diff: diff_summary,
         status,
     };
 
@@ -554,69 +564,101 @@ fn is_default_excluded_non_prod(rel: &str) -> bool {
         || rel.ends_with(".test.js")
 }
 
-fn compute_scores(findings: &[Finding], file_count: usize, diff_mode: bool) -> LayerScores {
-    // Sublinear-to-linear balanced scaling (N^0.75) prevents saturation on 1,000+ file monoliths
-    // while keeping sharp sensitivity on small 5-20 file packages.
-    let norm = (file_count as f64).powf(0.75).max(1.0);
-    let mut micro_raw = 0.0;
-    let mut meso_raw = 0.0;
-    let mut macro_raw = 0.0;
-    let mut syntax_raw = 0.0;
-    let mut diff_raw = 0.0;
-
-    for f in findings {
-        match f.layer {
-            Layer::Micro => micro_raw += f.impact_score,
-            Layer::Meso => meso_raw += f.impact_score,
-            Layer::Macro => macro_raw += f.impact_score,
-            Layer::Syntax => syntax_raw += f.impact_score,
-        }
-        if f.in_diff {
-            diff_raw += f.impact_score;
+/// Purely objective tie-breaker for ordering findings of the same severity:
+/// reads the finding's own primary measured metric without inventing a synthetic score.
+fn primary_metric_sort_key(f: &Finding) -> f64 {
+    for key in [
+        "cognitive_complexity",
+        "cyclomatic_complexity",
+        "branch_count",
+        "effective_lines",
+        "max_nesting_depth",
+        "cluster_size",
+        "count",
+    ] {
+        if let Some(v) = f.metrics.get(key).and_then(|v| v.as_f64()) {
+            return v;
         }
     }
-
-    let clamp100 = |v: f64| ((v.min(100.0)) * 10.0).round() / 10.0;
-    let micro = clamp100((micro_raw / norm) * 2.2);
-    let meso = clamp100((meso_raw / norm) * 2.5);
-    let macro_s = clamp100((macro_raw / norm) * 2.8);
-    let overall = clamp100(micro * 0.30 + meso * 0.25 + macro_s * 0.45 + syntax_raw.min(30.0));
-    let verification_tax = if diff_mode {
-        Some(clamp100(diff_raw * 2.2))
-    } else {
-        None
-    };
-
-    LayerScores {
-        micro_cognitive_load: micro,
-        meso_procedural_debt: meso,
-        macro_modular_mirage: macro_s,
-        overall_debt: overall,
-        verification_tax,
+    if let (Some(dst_i), Some(src_i)) = (
+        f.metrics.get("target_instability").and_then(|v| v.as_f64()),
+        f.metrics.get("source_instability").and_then(|v| v.as_f64()),
+    ) {
+        return dst_i - src_i;
     }
+    if let Some(v) = f
+        .metrics
+        .get("coupling_ratio")
+        .or_else(|| f.metrics.get("churn_ratio"))
+        .and_then(|v| v.as_f64())
+    {
+        return v;
+    }
+    0.0
 }
 
-fn compute_complexity_summary(metrics: &[FunctionMetrics]) -> ComplexitySummary {
+fn compute_graph_metrics(findings: &[Finding], internal_edges: usize) -> GraphMetricsSummary {
+    let mut gm = GraphMetricsSummary {
+        internal_edges,
+        ..GraphMetricsSummary::default()
+    };
+    for f in findings {
+        match f.rule_id.as_str() {
+            "dependency-cycle" => {
+                gm.dependency_cycles += 1;
+                if f.metrics.get("cross_layer").and_then(|v| v.as_bool()) == Some(true) {
+                    gm.cross_layer_cycles += 1;
+                }
+            }
+            "unstable-dependency" => {
+                gm.sdp_violations += 1;
+            }
+            "cross-file-duplicate-ast" => {
+                gm.clone_clusters += 1;
+                gm.cloned_functions += f
+                    .metrics
+                    .get("cluster_size")
+                    .and_then(|v| v.as_u64())
+                    .unwrap_or(2) as usize;
+            }
+            "git-cochange-coupling" => {
+                gm.cochange_pairs += 1;
+            }
+            _ => {}
+        }
+    }
+    gm
+}
+
+fn compute_function_metrics_summary(metrics: &[FunctionMetrics]) -> FunctionMetricsSummary {
     let mut cog: Vec<usize> = metrics.iter().map(|m| m.cognitive).collect();
     let mut cyc: Vec<usize> = metrics.iter().map(|m| m.cyclomatic).collect();
-    ComplexitySummary {
-        cognitive: compute_distribution(&mut cog),
-        cyclomatic: compute_distribution(&mut cyc),
+    let mut nest: Vec<usize> = metrics.iter().map(|m| m.max_nesting).collect();
+    let mut lines: Vec<usize> = metrics.iter().map(|m| m.effective_lines).collect();
+    FunctionMetricsSummary {
+        cognitive_complexity: compute_distribution(&mut cog),
+        cyclomatic_complexity: compute_distribution(&mut cyc),
+        nesting_depth: compute_distribution(&mut nest),
+        effective_lines: compute_distribution(&mut lines),
     }
 }
 
-fn compute_distribution(values: &mut [usize]) -> ComplexityDistribution {
+fn compute_distribution(values: &mut [usize]) -> Distribution {
     if values.is_empty() {
-        return ComplexityDistribution::default();
+        return Distribution::default();
     }
     values.sort_unstable();
     let n = values.len();
+    let sum: usize = values.iter().sum();
+    let mean = ((sum as f64 / n as f64) * 100.0).round() / 100.0;
     let pct = |p: usize| -> usize {
         // Nearest-rank percentile (1-indexed ceil(p/100 * N))
         let rank = (p * n).div_ceil(100).clamp(1, n);
         values[rank - 1]
     };
-    ComplexityDistribution {
+    Distribution {
+        sum,
+        mean,
         median: pct(50),
         p90: pct(90),
         p95: pct(95),

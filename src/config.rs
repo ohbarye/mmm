@@ -44,7 +44,6 @@ pub struct ThresholdConfig {
     pub too_many_branches: usize,
     pub min_clone_ast_nodes: usize,
     pub min_clone_lines: usize,
-    pub max_score: Option<f64>,
     pub fail_on: Option<Severity>,
 }
 
@@ -58,7 +57,6 @@ impl Default for ThresholdConfig {
             too_many_branches: 8,
             min_clone_ast_nodes: 25,
             min_clone_lines: 8,
-            max_score: None,
             fail_on: None,
         }
     }

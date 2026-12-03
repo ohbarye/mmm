@@ -91,7 +91,7 @@ pub fn build_check_next_actions(
                 top.location.file
             ),
             reason: format!(
-                "Inspect highest-impact {} finding ({}) with inline source context.",
+                "Inspect top-ranked {} finding ({}) with inline source context.",
                 top.layer.as_str(),
                 top.rule_id
             ),
@@ -122,7 +122,7 @@ pub fn build_check_next_actions(
         actions.push(NextAction {
             id: "save_baseline_before_refactor".into(),
             command: format!("mmm snapshot {target}"),
-            reason: "Capture current scores in .mmm/baseline.json before editing so the retention gate can verify net improvement.".into(),
+            reason: "Capture current metric distributions and finding counts in .mmm/baseline.json before editing so the retention gate can verify exact deltas.".into(),
             params: BTreeMap::new(),
         });
 
@@ -139,7 +139,7 @@ pub fn build_check_next_actions(
         actions.push(NextAction {
             id: "verify_after_refactor".into(),
             command: format!("mmm verify {target} --verify-cmd \"<test-command>\""),
-            reason: "Run tests and re-score against baseline; rejects regressions or Modular Mirage score gaming.".into(),
+            reason: "Run tests and compare exact metric/count deltas against baseline; rejects regressions and local-for-macro Modular Mirage trade-offs.".into(),
             params,
         });
     }
@@ -271,8 +271,8 @@ pub fn render_check_human(report: &CheckReport) -> String {
     let mut out = String::new();
     let s = &report.summary;
     out.push_str(&format!(
-        "mmm v{} | target: {} | grade: {} | overall_debt: {:.1}/100\n",
-        report.version, report.target, s.grade, s.scores.overall_debt
+        "mmm v{} | target: {} | status: {}\n",
+        report.version, report.target, s.status
     ));
     if let Some(cfg) = &report.config_path {
         out.push_str(&format!("  config: {cfg}\n"));
@@ -287,24 +287,67 @@ pub fn render_check_human(report: &CheckReport) -> String {
         s.suppressed_findings
     ));
     out.push_str(&format!(
-        "  complexity => cognitive(p50={} p90={} p95={} max={}) | cyclomatic(p50={} p90={} p95={} max={})\n",
-        s.complexity.cognitive.median,
-        s.complexity.cognitive.p90,
-        s.complexity.cognitive.p95,
-        s.complexity.cognitive.max,
-        s.complexity.cyclomatic.median,
-        s.complexity.cyclomatic.p90,
-        s.complexity.cyclomatic.p95,
-        s.complexity.cyclomatic.max,
+        "  severity   => critical: {} | error: {} | warning: {} | info: {}\n",
+        s.by_severity.get("critical").copied().unwrap_or(0),
+        s.by_severity.get("error").copied().unwrap_or(0),
+        s.by_severity.get("warning").copied().unwrap_or(0),
+        s.by_severity.get("info").copied().unwrap_or(0),
     ));
     out.push_str(&format!(
-        "  scores => micro(cognitive): {:.1} | meso(procedural): {:.1} | macro(mirage): {:.1}",
-        s.scores.micro_cognitive_load, s.scores.meso_procedural_debt, s.scores.macro_modular_mirage
+        "  layers     => micro: {} | meso: {} | macro: {}\n",
+        s.by_layer.get("micro").copied().unwrap_or(0),
+        s.by_layer.get("meso").copied().unwrap_or(0),
+        s.by_layer.get("macro").copied().unwrap_or(0),
     ));
-    if let Some(vt) = s.scores.verification_tax {
-        out.push_str(&format!(" | verification_tax(diff): {:.1}", vt));
+    let fm = &s.function_metrics;
+    out.push_str(&format!(
+        "  cognitive  => sum={} mean={:.2} p50={} p90={} p95={} max={}\n",
+        fm.cognitive_complexity.sum,
+        fm.cognitive_complexity.mean,
+        fm.cognitive_complexity.median,
+        fm.cognitive_complexity.p90,
+        fm.cognitive_complexity.p95,
+        fm.cognitive_complexity.max,
+    ));
+    out.push_str(&format!(
+        "  cyclomatic => sum={} mean={:.2} p50={} p90={} p95={} max={}\n",
+        fm.cyclomatic_complexity.sum,
+        fm.cyclomatic_complexity.mean,
+        fm.cyclomatic_complexity.median,
+        fm.cyclomatic_complexity.p90,
+        fm.cyclomatic_complexity.p95,
+        fm.cyclomatic_complexity.max,
+    ));
+    out.push_str(&format!(
+        "  nesting    => p50={} p90={} p95={} max={} | lines => p50={} p90={} p95={} max={}\n",
+        fm.nesting_depth.median,
+        fm.nesting_depth.p90,
+        fm.nesting_depth.p95,
+        fm.nesting_depth.max,
+        fm.effective_lines.median,
+        fm.effective_lines.p90,
+        fm.effective_lines.p95,
+        fm.effective_lines.max,
+    ));
+    let gm = &s.graph_metrics;
+    out.push_str(&format!(
+        "  macro      => edges={} cycles={} (cross_layer={}) sdp={} clone_clusters={} ({} fns) cochange={}\n",
+        gm.internal_edges,
+        gm.dependency_cycles,
+        gm.cross_layer_cycles,
+        gm.sdp_violations,
+        gm.clone_clusters,
+        gm.cloned_functions,
+        gm.cochange_pairs,
+    ));
+    if let Some(diff) = &s.diff {
+        out.push_str(&format!(
+            "  diff       => findings_in_diff={} (error: {}, warning: {})\n",
+            diff.findings_in_diff,
+            diff.by_severity.get("error").copied().unwrap_or(0),
+            diff.by_severity.get("warning").copied().unwrap_or(0),
+        ));
     }
-    out.push('\n');
 
     if !report.top_functions.is_empty() {
         out.push_str("\nTop Complex Functions:\n");
@@ -362,6 +405,7 @@ pub fn render_check_human(report: &CheckReport) -> String {
 
 pub fn render_verify_human(report: &VerifyReport) -> String {
     let mut out = String::new();
+    let s = &report.current_summary;
     out.push_str(&format!(
         "mmm verify v{} | decision: {}\n",
         report.version, report.decision
@@ -373,16 +417,36 @@ pub fn render_verify_human(report: &VerifyReport) -> String {
         report.test_gate.duration_ms
     ));
     out.push_str(&format!(
-        "  scores => overall: {:.1} | micro: {:.1} | meso: {:.1} | macro: {:.1}\n",
-        report.current_scores.overall_debt,
-        report.current_scores.micro_cognitive_load,
-        report.current_scores.meso_procedural_debt,
-        report.current_scores.macro_modular_mirage
+        "  findings => total: {} | micro: {} | meso: {} | macro: {} | error+critical: {}\n",
+        s.total_findings,
+        s.by_layer.get("micro").copied().unwrap_or(0),
+        s.by_layer.get("meso").copied().unwrap_or(0),
+        s.by_layer.get("macro").copied().unwrap_or(0),
+        s.by_severity.get("error").copied().unwrap_or(0)
+            + s.by_severity.get("critical").copied().unwrap_or(0),
+    ));
+    out.push_str(&format!(
+        "  metrics  => cognitive(sum={} max={}) | cyclomatic(sum={} max={}) | cycles={} | sdp={} | clones={}\n",
+        s.function_metrics.cognitive_complexity.sum,
+        s.function_metrics.cognitive_complexity.max,
+        s.function_metrics.cyclomatic_complexity.sum,
+        s.function_metrics.cyclomatic_complexity.max,
+        s.graph_metrics.dependency_cycles,
+        s.graph_metrics.sdp_violations,
+        s.graph_metrics.clone_clusters,
     ));
     if let Some(d) = &report.delta {
         out.push_str(&format!(
-            "  delta  => overall: {:+.1} | micro: {:+.1} | meso: {:+.1} | macro: {:+.1}\n",
-            d.overall_debt, d.micro_cognitive_load, d.meso_procedural_debt, d.macro_modular_mirage
+            "  delta    => total: {:+} | micro: {:+} | meso: {:+} | macro: {:+} | error+critical: {:+} | cog_sum: {:+} | cyc_sum: {:+} | cycles: {:+} | clones: {:+}\n",
+            d.total_findings,
+            d.micro_findings,
+            d.meso_findings,
+            d.macro_findings,
+            d.error_or_critical_findings,
+            d.cognitive_sum,
+            d.cyclomatic_sum,
+            d.dependency_cycles,
+            d.clone_clusters,
         ));
     }
     for r in &report.reasons {
@@ -419,13 +483,14 @@ pub fn generate_schema_json() -> serde_json::Value {
         "tool": TOOL_NAME,
         "version": TOOL_VERSION,
         "design_principles": [
+            "Grounded SE & mathematical metrics only (McCabe Cyclomatic V(G), Campbell/Sonar Cognitive Complexity, Robert C. Martin SDP I = Ce/(Ca+Ce), Jaccard AST similarity, exact counts and order-statistic distributions; no arbitrary synthetic scores or grades)",
             "JSON-by-default (ANSI-free structured output; --compact, --human, --format simple|jsonl|sarif)",
             "Context-window protection (--limit 20, --offset pagination, -C source context)",
             "HATEOAS next_actions with typed params on every response",
             "Fail-loudly tail summary with full log path",
             "cccc-inspired parallel Rayon parsing, content-hash --cache, mmm.toml auto-discovery, dual Cognitive+Cyclomatic complexity",
             "ast-grep-inspired inline suppressions (mmm-ignore), per-rule severity overrides, and declarative [[custom_rules]] with inside/has/pattern relational matchers",
-            "Retention gate (mmm verify --verify-cmd) preventing test breakage and Modular Mirage score gaming",
+            "Retention gate (mmm verify --verify-cmd) enforcing test passage and exact metric/count non-regression against baseline",
             "Single-source schema and Agent SKILL.md generation"
         ],
         "supported_languages": langs,
@@ -448,7 +513,7 @@ pub fn generate_schema_json() -> serde_json::Value {
                     { "name": "--boundary", "type": "repeatable<glob>", "description": "Intentionally isolated domain boundary glob (e.g. app/**/billing/**)" },
                     { "name": "--config", "type": "optional<path>", "description": "Explicit mmm.toml path (overrides auto-discovery)" },
                     { "name": "--no-config", "type": "bool", "default": false, "description": "Ignore mmm.toml / .mmm.toml" },
-                    { "name": "--diff", "type": "optional<string>", "description": "Limit findings to git diff and compute verification_tax" },
+                    { "name": "--diff", "type": "optional<string>", "description": "Limit findings to git diff and populate summary.diff counts" },
                     { "name": "--limit", "type": "usize", "default": 20, "description": "Maximum findings returned in one page" },
                     { "name": "--offset", "type": "usize", "default": 0, "description": "Pagination offset" },
                     { "name": "--file", "type": "optional<string>", "description": "Filter findings matching file path substring" },
@@ -458,7 +523,6 @@ pub fn generate_schema_json() -> serde_json::Value {
                     { "name": "--format", "type": "enum", "default": "json", "enum": ["json", "jsonl", "sarif", "simple", "human"], "description": "Output format" },
                     { "name": "--compact", "type": "bool", "default": false, "description": "Emit compact single-line JSON (lowest token usage)" },
                     { "name": "--human", "type": "bool", "default": false, "description": "Shorthand for --format human" },
-                    { "name": "--max-score", "type": "optional<f64>", "description": "Fail loudly (exit 2) if overall_debt exceeds threshold" },
                     { "name": "--fail-on", "type": "optional<enum>", "enum": ["info", "warning", "error", "critical"], "description": "Fail loudly (exit 2) if any finding in scope meets or exceeds this severity" },
                     { "name": "--max-cognitive", "type": "optional<usize>", "description": "Cognitive complexity threshold & exit gate (cccc-style)" },
                     { "name": "--max-cyclomatic", "type": "optional<usize>", "description": "Cyclomatic complexity threshold & exit gate (cccc-style)" },
@@ -472,7 +536,7 @@ pub fn generate_schema_json() -> serde_json::Value {
             },
             {
                 "name": "snapshot",
-                "summary": "Save a baseline score snapshot (.mmm/baseline.json) before starting an autonomous refactoring loop.",
+                "summary": "Save a baseline metric & finding snapshot (.mmm/baseline.json) before starting an autonomous refactoring loop.",
                 "args": [
                     { "name": "path", "type": "path", "default": ".", "description": "Target directory" },
                     { "name": "--out", "type": "path", "default": ".mmm/baseline.json", "description": "Output baseline JSON path" }
@@ -480,7 +544,7 @@ pub fn generate_schema_json() -> serde_json::Value {
             },
             {
                 "name": "verify",
-                "summary": "Retention gate: execute --verify-cmd tests and re-analyze against baseline; rejects test failures and Modular Mirage score gaming.",
+                "summary": "Retention gate: execute --verify-cmd tests and compare exact metric/count deltas against baseline; rejects test failures and local-for-macro regressions.",
                 "args": [
                     { "name": "path", "type": "path", "default": ".", "description": "Target directory" },
                     { "name": "--verify-cmd", "type": "string", "required": true, "description": "Shell command to run test suite" },
@@ -531,11 +595,11 @@ description: Use the `mmm` CLI to detect and autonomously refactor Modular Mirag
    ```bash
    mmm check . --lang ruby --cache --limit 20
    ```
-   For PR/change-only Verification Tax and CI severity gating:
+   For PR/change-only diff scoping and CI severity gating:
    ```bash
    mmm check . --diff HEAD~1 --fail-on error
    ```
-   For cross-file complexity ranking (`cccc`-style; `summary.complexity` also includes `median`/`p90`/`p95`/`max` rollups):
+   For cross-file complexity ranking (`cccc`-style; `summary.function_metrics` includes `sum`/`mean`/`median`/`p90`/`p95`/`max` rollups and `summary.graph_metrics` includes exact cycle/SDP/clone counts):
    ```bash
    mmm check . --top-cognitive 10
    ```
@@ -555,7 +619,7 @@ description: Use the `mmm` CLI to detect and autonomously refactor Modular Mirag
    ```bash
    mmm verify . --verify-cmd "bundle exec rspec"
    ```
-   - `decision: "ACCEPT"` means tests pass and debt improved without Modular Mirage regression.
+   - `decision: "ACCEPT"` means tests pass and exact metric/finding deltas held or improved without Modular Mirage regression.
    - `decision: "REJECT"` exits non-zero and prints a tail summary + full log path.
 
 ## Active Rules (Single Source of Truth)

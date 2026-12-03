@@ -75,7 +75,6 @@ pub fn analyze_file_micro(
                 rule_id: "deep-nesting".into(),
                 layer: Layer::Micro,
                 severity: sev,
-                impact_score: sev.weight() + (max_depth - thresholds.max_nesting) as f64 * 1.5,
                 message: format!(
                     "Function '{}' reaches control-flow nesting depth {} (threshold {}), increasing regressive eye-tracking jumps.",
                     func.name, max_depth, thresholds.max_nesting
@@ -113,8 +112,6 @@ pub fn analyze_file_micro(
                 rule_id: "cognitive-complexity".into(),
                 layer: Layer::Micro,
                 severity: sev,
-                impact_score: sev.weight()
-                    + ((cognitive_score - thresholds.max_cognitive) as f64 * 0.4).min(8.0),
                 message: format!(
                     "Function '{}' has cognitive complexity {} (threshold {}, cyclomatic {}).",
                     func.name, cognitive_score, thresholds.max_cognitive, cyclomatic_score
@@ -152,8 +149,6 @@ pub fn analyze_file_micro(
                 rule_id: "cyclomatic-complexity".into(),
                 layer: Layer::Micro,
                 severity: sev,
-                impact_score: sev.weight()
-                    + ((cyclomatic_score - thresholds.max_cyclomatic) as f64 * 0.45).min(6.0),
                 message: format!(
                     "Function '{}' has McCabe cyclomatic complexity {} (threshold {}).",
                     func.name, cyclomatic_score, thresholds.max_cyclomatic
@@ -337,7 +332,6 @@ fn detect_atoms_of_confusion(
                     rule_id: "ruby-precedence-logic".into(),
                     layer: Layer::Micro,
                     severity: Severity::Warning,
-                    impact_score: Severity::Warning.weight() + 2.5,
                     message: format!(
                         "Ruby Atom of Confusion: low-precedence `and`/`or` mixed with assignment or `&&`/`||` in '{}' at line {}.",
                         func.name, node.span.start_line
@@ -369,7 +363,6 @@ fn detect_atoms_of_confusion(
                 rule_id: "nested-ternary".into(),
                 layer: Layer::Micro,
                 severity: Severity::Warning,
-                impact_score: Severity::Warning.weight() + 2.0,
                 message: format!(
                     "Atom of Confusion: nested conditional/ternary expression in '{}' at line {}.",
                     func.name, node.span.start_line
@@ -412,7 +405,6 @@ fn detect_atoms_of_confusion(
                     rule_id: "assignment-in-condition".into(),
                     layer: Layer::Micro,
                     severity: Severity::Error,
-                    impact_score: Severity::Error.weight() + 1.5,
                     message: format!(
                         "Atom of Confusion: assignment embedded inside condition in '{}' at line {}.",
                         func.name, cond.span.start_line
@@ -452,8 +444,6 @@ fn detect_atoms_of_confusion(
                     rule_id: "complex-boolean-condition".into(),
                     layer: Layer::Micro,
                     severity: Severity::Warning,
-                    impact_score: Severity::Warning.weight()
-                        + if unparenthesized_mixed { 2.0 } else { 1.0 },
                     message: format!(
                         "Atom of Confusion: complex boolean condition in '{}' (&&:{}, ||:{}, negations:{}).",
                         func.name, and_count, or_count, neg_count
@@ -488,7 +478,6 @@ fn detect_atoms_of_confusion(
                         rule_id: "omitted-braces".into(),
                         layer: Layer::Micro,
                         severity: Severity::Warning,
-                        impact_score: Severity::Warning.weight(),
                         message: format!(
                             "Atom of Confusion: control-flow statement without braces '{{}}' in '{}' at line {}.",
                             func.name, node.span.start_line
@@ -628,7 +617,6 @@ fn detect_cryptic_identifiers(file: &UFile, func: &UFunction, seq: &mut usize, f
             rule_id: "cryptic-identifier".into(),
             layer: Layer::Micro,
             severity: Severity::Info,
-            impact_score: Severity::Info.weight() + (bad_names.len() as f64 * 0.5).min(3.0),
             message: format!(
                 "Function '{}' uses {} cryptic/generic identifiers ({}), increasing reader working-memory load.",
                 func.name,

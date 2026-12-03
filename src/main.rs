@@ -3,7 +3,7 @@ use mmm::analyzers::{run_analysis, AnalysisOptions};
 use mmm::config::discover_and_load;
 use mmm::git::collect_diff_scope;
 use mmm::model::{
-    BaselineSnapshot, CheckReport, Layer, NextAction, Pagination, ParamSpec, ScoreDelta, Severity,
+    BaselineSnapshot, CheckReport, Layer, MetricDelta, NextAction, Pagination, ParamSpec, Severity,
     VerifyCommandResult, VerifyReport,
 };
 use mmm::output::{
@@ -150,10 +150,6 @@ struct CheckCliArgs {
     #[arg(long, default_value_t = false)]
     human: bool,
 
-    /// Fail loudly (exit code 2) if overall_debt exceeds this threshold
-    #[arg(long)]
-    max_score: Option<f64>,
-
     /// Fail loudly (exit code 2) if any finding in scope meets or exceeds this severity
     #[arg(long, value_enum)]
     fail_on: Option<SeverityArg>,
@@ -278,7 +274,6 @@ fn main() -> ExitCode {
             context: c.context,
             format: if c.human { OutputFormat::Human } else { c.format },
             compact: c.compact,
-            max_score: c.max_score,
             fail_on: c.fail_on.map(Into::into),
             max_cognitive: c.max_cognitive,
             max_cyclomatic: c.max_cyclomatic,
@@ -337,7 +332,6 @@ struct CheckArgs {
     context: usize,
     format: OutputFormat,
     compact: bool,
-    max_score: Option<f64>,
     fail_on: Option<Severity>,
     max_cognitive: Option<usize>,
     max_cyclomatic: Option<usize>,
@@ -385,7 +379,6 @@ fn run_check(args: CheckArgs) -> ExitCode {
     if let Some(mcy) = args.max_cyclomatic {
         cfg.thresholds.max_cyclomatic = mcy;
     }
-    let effective_max_score = args.max_score.or(cfg.thresholds.max_score);
     let effective_fail_on = args.fail_on.or(cfg.thresholds.fail_on);
 
     let use_cache = (args.cache || cfg.cache) && !args.no_cache;
@@ -483,9 +476,6 @@ fn run_check(args: CheckArgs) -> ExitCode {
         args.diff.as_deref(),
     );
 
-    let score_exceeded = effective_max_score
-        .map(|max| result.summary.scores.overall_debt > max)
-        .unwrap_or(false);
     let cog_exceeded = args
         .max_cognitive
         .map(|max| result.max_cognitive_observed > max)
@@ -505,8 +495,7 @@ fn run_check(args: CheckArgs) -> ExitCode {
         .unwrap_or(0);
     let severity_exceeded = fail_on_count > 0;
     let has_parse_errors = result.summary.parse_errors > 0;
-    let failed_gate =
-        has_parse_errors || score_exceeded || cog_exceeded || cyc_exceeded || severity_exceeded;
+    let failed_gate = has_parse_errors || cog_exceeded || cyc_exceeded || severity_exceeded;
 
     let mut log_path = None;
     if failed_gate {
@@ -547,13 +536,6 @@ fn run_check(args: CheckArgs) -> ExitCode {
         if has_parse_errors {
             fail_reasons.push(format!("parse_errors={}", report.summary.parse_errors));
         }
-        if score_exceeded {
-            fail_reasons.push(format!(
-                "overall_debt={:.1}>{:.1}",
-                report.summary.scores.overall_debt,
-                effective_max_score.unwrap_or(0.0)
-            ));
-        }
         if cog_exceeded {
             fail_reasons.push(format!(
                 "max_cognitive={}>{}",
@@ -574,10 +556,12 @@ fn run_check(args: CheckArgs) -> ExitCode {
             fail_reasons.push(format!("severity>={sev_label} (count={fail_on_count})"));
         }
         eprintln!(
-            "MMM_FAIL: {} | grade={} | findings={} | log={}",
+            "MMM_FAIL: {} | status={} | findings={} (error={}, warning={}) | log={}",
             fail_reasons.join(", "),
-            report.summary.grade,
+            report.summary.status,
             report.summary.total_findings,
+            report.summary.by_severity.get("error").copied().unwrap_or(0),
+            report.summary.by_severity.get("warning").copied().unwrap_or(0),
             log_path.unwrap_or_else(|| "none".into())
         );
         return ExitCode::from(2);
@@ -662,9 +646,11 @@ fn run_snapshot(
     let snapshot = BaselineSnapshot {
         created_at_epoch_s: now_s,
         target: path.to_string_lossy().to_string(),
-        scores: result.summary.scores.clone(),
         total_findings: result.summary.total_findings,
         by_layer: result.summary.by_layer.clone(),
+        by_severity: result.summary.by_severity.clone(),
+        function_metrics: result.summary.function_metrics.clone(),
+        graph_metrics: result.summary.graph_metrics.clone(),
         finding_fingerprints: fingerprints,
     };
 
@@ -683,13 +669,16 @@ fn run_snapshot(
         "version": TOOL_VERSION,
         "status": "baseline_saved",
         "baseline_path": out_path.to_string_lossy(),
-        "scores": snapshot.scores,
         "total_findings": snapshot.total_findings,
+        "by_layer": snapshot.by_layer,
+        "by_severity": snapshot.by_severity,
+        "function_metrics": snapshot.function_metrics,
+        "graph_metrics": snapshot.graph_metrics,
         "next_actions": [
             {
                 "id": "verify_after_edits",
                 "command": format!("mmm verify {target_str} --verify-cmd \"<test-command>\""),
-                "reason": "After refactoring, execute the retention gate to confirm tests pass and structural debt decreases."
+                "reason": "After refactoring, execute the retention gate to confirm tests pass and exact metric/finding deltas did not regress."
             }
         ]
     });
@@ -796,7 +785,7 @@ fn run_verify(
 
     let mut reasons = Vec::new();
     let mut accepted = true;
-    let mut gaming_detected = false;
+    let mut mirage_regression_detected = false;
 
     if !test_gate.passed {
         accepted = false;
@@ -814,43 +803,97 @@ fn run_verify(
         ));
     }
 
-    let delta = baseline_snap.as_ref().map(|b| {
-        let round1 = |v: f64| (v * 10.0).round() / 10.0;
-        let d_micro = round1(analysis.summary.scores.micro_cognitive_load - b.scores.micro_cognitive_load);
-        let d_meso = round1(analysis.summary.scores.meso_procedural_debt - b.scores.meso_procedural_debt);
-        let d_macro = round1(analysis.summary.scores.macro_modular_mirage - b.scores.macro_modular_mirage);
-        let d_overall = round1(analysis.summary.scores.overall_debt - b.scores.overall_debt);
+    let layer_count = |map: &BTreeMap<String, usize>, k: &str| -> isize {
+        map.get(k).copied().unwrap_or(0) as isize
+    };
+    let err_crit_count = |map: &BTreeMap<String, usize>| -> isize {
+        (map.get("error").copied().unwrap_or(0) + map.get("critical").copied().unwrap_or(0)) as isize
+    };
 
-        if (d_micro < 0.0 || d_meso < 0.0) && d_macro >= 3.0 {
-            gaming_detected = true;
+    let delta = baseline_snap.as_ref().map(|b| {
+        let s = &analysis.summary;
+        let d_total = s.total_findings as isize - b.total_findings as isize;
+        let d_micro = layer_count(&s.by_layer, "micro") - layer_count(&b.by_layer, "micro");
+        let d_meso = layer_count(&s.by_layer, "meso") - layer_count(&b.by_layer, "meso");
+        let d_macro = layer_count(&s.by_layer, "macro") - layer_count(&b.by_layer, "macro");
+        let d_err_crit = err_crit_count(&s.by_severity) - err_crit_count(&b.by_severity);
+        let d_cog_sum = s.function_metrics.cognitive_complexity.sum as isize
+            - b.function_metrics.cognitive_complexity.sum as isize;
+        let d_cog_max = s.function_metrics.cognitive_complexity.max as isize
+            - b.function_metrics.cognitive_complexity.max as isize;
+        let d_cyc_sum = s.function_metrics.cyclomatic_complexity.sum as isize
+            - b.function_metrics.cyclomatic_complexity.sum as isize;
+        let d_cyc_max = s.function_metrics.cyclomatic_complexity.max as isize
+            - b.function_metrics.cyclomatic_complexity.max as isize;
+        let d_cycles = s.graph_metrics.dependency_cycles as isize
+            - b.graph_metrics.dependency_cycles as isize;
+        let d_cross_cycles = s.graph_metrics.cross_layer_cycles as isize
+            - b.graph_metrics.cross_layer_cycles as isize;
+        let d_sdp = s.graph_metrics.sdp_violations as isize
+            - b.graph_metrics.sdp_violations as isize;
+        let d_clones = s.graph_metrics.clone_clusters as isize
+            - b.graph_metrics.clone_clusters as isize;
+        let d_cloned_fns = s.graph_metrics.cloned_functions as isize
+            - b.graph_metrics.cloned_functions as isize;
+
+        let local_improved = d_micro < 0 || d_meso < 0 || d_cog_sum < 0 || d_cyc_sum < 0;
+        let macro_regressed =
+            d_macro > 0 || d_cycles > 0 || d_sdp > 0 || d_clones > 0;
+
+        if local_improved && macro_regressed {
+            mirage_regression_detected = true;
             accepted = false;
             reasons.push(format!(
-                "Modular Mirage score gaming detected: local micro/meso improved ({:+.1}/{:+.1}) while macro Modular Mirage worsened ({:+.1}). Consolidate instead of scattering files.",
-                d_micro, d_meso, d_macro
+                "Modular Mirage regression detected: local metrics improved (micro {:+}, meso {:+}, cognitive_sum {:+}) while macro structural findings increased (macro {:+}, cycles {:+}, sdp {:+}, clone_clusters {:+}).",
+                d_micro, d_meso, d_cog_sum, d_macro, d_cycles, d_sdp, d_clones
             ));
-        } else if d_overall > 2.0 {
+        } else if d_err_crit > 0 {
             accepted = false;
             reasons.push(format!(
-                "Overall structural debt regressed by {:+.1} points (baseline {:.1} -> current {:.1}).",
-                d_overall, b.scores.overall_debt, analysis.summary.scores.overall_debt
+                "Error/critical findings increased by {:+} (baseline {} -> current {}).",
+                d_err_crit,
+                err_crit_count(&b.by_severity),
+                err_crit_count(&s.by_severity),
+            ));
+        } else if macro_regressed {
+            accepted = false;
+            reasons.push(format!(
+                "Macro structural findings regressed (macro {:+}, cycles {:+}, sdp {:+}, clone_clusters {:+}).",
+                d_macro, d_cycles, d_sdp, d_clones
+            ));
+        } else if d_total > 0 {
+            accepted = false;
+            reasons.push(format!(
+                "Total findings increased by {:+} (baseline {} -> current {}).",
+                d_total, b.total_findings, s.total_findings
             ));
         }
 
-        ScoreDelta {
-            micro_cognitive_load: d_micro,
-            meso_procedural_debt: d_meso,
-            macro_modular_mirage: d_macro,
-            overall_debt: d_overall,
+        MetricDelta {
+            total_findings: d_total,
+            micro_findings: d_micro,
+            meso_findings: d_meso,
+            macro_findings: d_macro,
+            error_or_critical_findings: d_err_crit,
+            cognitive_sum: d_cog_sum,
+            cognitive_max: d_cog_max,
+            cyclomatic_sum: d_cyc_sum,
+            cyclomatic_max: d_cyc_max,
+            dependency_cycles: d_cycles,
+            cross_layer_cycles: d_cross_cycles,
+            sdp_violations: d_sdp,
+            clone_clusters: d_clones,
+            cloned_functions: d_cloned_fns,
         }
     });
 
     if baseline_snap.is_none() {
         reasons.push(format!(
-            "No baseline found at '{}'; evaluated test gate and syntax gate only. Run `mmm snapshot` to enable delta gating.",
+            "No baseline found at '{}'; evaluated test gate and syntax gate only. Run `mmm snapshot` to enable exact-delta gating.",
             baseline_path.display()
         ));
     } else if accepted {
-        reasons.push("Tests passed and structural debt held or improved without Modular Mirage regression.".into());
+        reasons.push("Tests passed and exact metric/finding counts held or improved without Modular Mirage regression.".into());
     }
 
     let decision = if accepted { "ACCEPT" } else { "REJECT" }.to_string();
@@ -868,7 +911,7 @@ fn run_verify(
             next_actions.push(NextAction {
                 id: "next_refactor_target".into(),
                 command: format!("mmm check {target_str} --limit 10"),
-                reason: "Pick the next highest-impact finding to improve.".into(),
+                reason: "Pick the next highest-severity finding to improve.".into(),
                 params: BTreeMap::new(),
             });
         }
@@ -899,26 +942,30 @@ fn run_verify(
     }
 
     let tail_summary = format!(
-        "MMM_VERIFY_{}: test_exit={} overall_debt={:.1} macro={:.1} findings={} log={}",
+        "MMM_VERIFY_{}: test_exit={} findings={} (micro={} meso={} macro={}) cycles={} clones={} log={}",
         decision,
         test_gate.exit_code,
-        analysis.summary.scores.overall_debt,
-        analysis.summary.scores.macro_modular_mirage,
         analysis.summary.total_findings,
+        layer_count(&analysis.summary.by_layer, "micro"),
+        layer_count(&analysis.summary.by_layer, "meso"),
+        layer_count(&analysis.summary.by_layer, "macro"),
+        analysis.summary.graph_metrics.dependency_cycles,
+        analysis.summary.graph_metrics.clone_clusters,
         log_path
     );
 
+    let remaining_findings = analysis.summary.total_findings;
     let report = VerifyReport {
         tool: TOOL_NAME.into(),
         version: TOOL_VERSION.into(),
         decision: decision.clone(),
         reasons,
-        modular_mirage_gaming_detected: gaming_detected,
+        modular_mirage_regression_detected: mirage_regression_detected,
         test_gate,
-        current_scores: analysis.summary.scores,
-        baseline_scores: baseline_snap.map(|b| b.scores),
+        current_summary: analysis.summary,
+        baseline: baseline_snap,
         delta,
-        remaining_findings: analysis.summary.total_findings,
+        remaining_findings,
         next_actions,
         tail_summary: tail_summary.clone(),
     };

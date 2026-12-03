@@ -121,7 +121,7 @@ pub fn analyze_macro(
     isolated_boundaries: &[String],
     git_signals: Option<&GitHistorySignals>,
     inheritance: &InheritanceIndex,
-) -> Vec<Finding> {
+) -> (Vec<Finding>, usize) {
     let mut findings = Vec::new();
     let mut seq = 0usize;
 
@@ -135,6 +135,7 @@ pub fn analyze_macro(
 
     // 2. Module Dependency Graph: Unstable Dependency, Dependency Cycles, Scattered Micro-Fragments
     let graph = build_dependency_graph(files);
+    let internal_edges: usize = graph.outgoing.values().map(BTreeSet::len).sum();
     detect_dependency_smells(files, &graph, inheritance, &mut seq, &mut findings);
 
     // 3. Git Temporal Coupling (Co-change & Short-Term Churn)
@@ -143,7 +144,7 @@ pub fn analyze_macro(
         detect_git_coupling(git, &known_files, &mut seq, &mut findings);
     }
 
-    findings
+    (findings, internal_edges)
 }
 
 struct FuncRef<'a> {
@@ -365,9 +366,6 @@ fn detect_cross_file_clones(
             rule_id: "cross-file-duplicate-ast".into(),
             layer: Layer::Macro,
             severity: sev,
-            impact_score: sev.weight()
-                + (similarity * 4.0)
-                + ((members.len().saturating_sub(2) as f64) * 1.2).min(6.0),
             message: format!(
                 "Modular Mirage (clone cluster of {}): '{}' ({}:{}) and {} share {:.0}% normalized AST structure across {} files.",
                 members.len(),
@@ -736,7 +734,7 @@ fn detect_dependency_smells(
                         let is_sti_pair = inheritance.is_subclass_of(&pair[0], &pair[1])
                             || inheritance.is_subclass_of(&pair[1], &pair[0]);
 
-                        let (severity, impact_score, message, fix_hint) = if is_rails_model_pair {
+                        let (severity, message, fix_hint) = if is_rails_model_pair {
                             let kind_note = if is_sti_pair {
                                 "STI parent/subclass model cycle"
                             } else {
@@ -744,7 +742,6 @@ fn detect_dependency_smells(
                             };
                             (
                                 Severity::Info,
-                                Severity::Info.weight() + 1.0,
                                 format!(
                                     "Rails Model Cycle ({kind_note}): '{}' and '{}' reference each other.",
                                     pair[0], pair[1]
@@ -759,7 +756,6 @@ fn detect_dependency_smells(
                             let lb = layer_b.unwrap_or("other");
                             (
                                 Severity::Error,
-                                Severity::Error.weight() + 3.5,
                                 format!(
                                     "Modular Mirage (cross-layer {la} <-> {lb} cycle): circular dependency between '{}' and '{}'.",
                                     pair[0], pair[1]
@@ -772,7 +768,6 @@ fn detect_dependency_smells(
                         } else {
                             (
                                 Severity::Error,
-                                Severity::Error.weight() + 3.0,
                                 format!(
                                     "Modular Mirage: circular dependency between '{}' and '{}'.",
                                     pair[0], pair[1]
@@ -799,7 +794,6 @@ fn detect_dependency_smells(
                             rule_id: "dependency-cycle".into(),
                             layer: Layer::Macro,
                             severity,
-                            impact_score,
                             message,
                             fix_hint,
                             location: Location {
@@ -863,7 +857,6 @@ fn detect_dependency_smells(
                     rule_id: "unstable-dependency".into(),
                     layer: Layer::Macro,
                     severity: Severity::Warning,
-                    impact_score: Severity::Warning.weight() + (dst_i - src_i) * 5.0,
                     message: format!(
                         "Modular Mirage (Unstable Dependency): stable module '{}' (I={:.2}, fan-in={}) depends on unstable '{}' (I={:.2}, fan-out={}).",
                         src, src_i, src_ca, dst, dst_i, dst_ce
@@ -947,7 +940,6 @@ fn detect_dependency_smells(
                         rule_id: "scattered-functionality".into(),
                         layer: Layer::Macro,
                         severity: Severity::Warning,
-                        impact_score: Severity::Warning.weight() + 2.0,
                         message: format!(
                             "Modular Mirage (Scattered Fragment): tiny module '{}' ({} lines, 1 function) has only 1 caller '{}' in the same directory while importing {} internal modules.",
                             f.rel_path, f.line_count, sole_caller, ce
@@ -1021,7 +1013,6 @@ fn detect_git_coupling(
             rule_id: "git-cochange-coupling".into(),
             layer: Layer::Macro,
             severity: Severity::Warning,
-            impact_score: Severity::Warning.weight() + (pair.coupling_ratio * 3.5),
             message: format!(
                 "Temporal Coupling: '{}' and '{}' changed together in {}/{} commits ({:.0}% co-change).",
                 pair.file_a,
@@ -1069,7 +1060,6 @@ fn detect_git_coupling(
                     rule_id: "git-short-term-churn".into(),
                     layer: Layer::Macro,
                     severity: Severity::Info,
-                    impact_score: Severity::Info.weight() + (ratio * 3.0),
                     message: format!(
                         "High Short-Term Churn: '{}' was modified in {}/{} recent commits ({:.0}%).",
                         path, commits, git.commits_scanned, ratio * 100.0

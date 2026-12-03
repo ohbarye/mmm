@@ -76,7 +76,6 @@ fn walk<'a>(
             rule_id: rule.id.clone(),
             layer: rule.layer,
             severity: rule.severity,
-            impact_score: rule.severity.weight() + 1.0,
             message: rule.message.clone(),
             fix_hint: rule.fix_hint.clone(),
             location: Location {

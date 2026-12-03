@@ -40,7 +40,7 @@ See `docs/HANDOFF.md` for the prioritized roadmap, known Rails heuristics to ref
 - `src/analyzers/meso.rs` — Meso layer detectors (respects idiomatic Ruby abstract `base.rb` `raise NotImplementedError`).
 - `src/analyzers/macro_layer.rs` — Macro layer: Union-Find clone clustering, `--boundary` / `isolated_boundaries`, import & Zeitwerk dependency graph, Git co-change/churn (excludes `impl + spec` pairs).
 - `src/analyzers/custom.rs` — `ast-grep`-style declarative relational custom rules (`[[custom_rules]]`: `node_kind`, `inside`, `has`, `pattern`).
-- `src/analyzers/mod.rs` — Rayon parallel walker, default test/spec/migration exclusion (`--include-tests`), cache integration, inline suppression & `[rules]` severity overrides, scoring.
+- `src/analyzers/mod.rs` — Rayon parallel walker, default test/spec/migration exclusion (`--include-tests`), cache integration, inline suppression & `[rules]` severity overrides, grounded metric distribution & graph-metric aggregation.
 - `src/config.rs` — Ancestor-walking `mmm.toml` / `.mmm.toml` discovery and schema (`MmmConfig`).
 - `src/cache.rs` — Content-hash + config-hash incremental file cache (`.mmm/cache.json`).
 - `src/git.rs` — `git diff` hunk parser (`--diff`) and `git log` co-change/churn scanner (250 commits).
@@ -62,7 +62,7 @@ See `docs/HANDOFF.md` for the prioritized roadmap, known Rails heuristics to ref
 4. **Syntax Error Guard**:
    - Files with parse errors must always fail loudly (exit 2) and must never be silently scored as zero-debt clean code or suppressed by `mmm-ignore`.
 5. **Retention Gate Integrity**:
-   - `mmm verify` must reject both failing `--verify-cmd` tests AND Modular Mirage score gaming (improving local Micro/Meso while worsening Macro).
+   - `mmm verify` must reject failing `--verify-cmd` tests, syntax errors, and Modular Mirage regressions (improving local Micro/Meso counts/complexity while increasing Macro structural findings) using exact metric/count deltas—never opaque heuristic scores or grades.
 6. **Real-World Rails Signal-to-Noise**:
    - Respect Ruby/Rails idioms: parenthesized `if (x = expr)` is allowed, `base.rb` / `*_base.rb` `raise NotImplementedError` is allowed, `impl + spec` Git co-change is ignored, and `--boundary` / `isolated_boundaries` suppresses intentional cross-boundary duplication.
 7. **Verification Before Finishing**:

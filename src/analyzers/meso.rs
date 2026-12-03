@@ -25,8 +25,6 @@ pub fn analyze_file_meso(file: &UFile, thresholds: &ThresholdConfig) -> Vec<Find
                 rule_id: "long-method".into(),
                 layer: Layer::Meso,
                 severity: sev,
-                impact_score: sev.weight()
-                    + ((func.effective_lines - thresholds.long_method_lines) as f64 * 0.12).min(8.0),
                 message: format!(
                     "Long Method: '{}' spans {} effective lines (threshold {}).",
                     func.name, func.effective_lines, thresholds.long_method_lines
@@ -65,8 +63,6 @@ pub fn analyze_file_meso(file: &UFile, thresholds: &ThresholdConfig) -> Vec<Find
                 rule_id: "too-many-branches".into(),
                 layer: Layer::Meso,
                 severity: sev,
-                impact_score: sev.weight()
-                    + ((branches - thresholds.too_many_branches) as f64 * 0.8).min(7.0),
                 message: format!(
                     "Too Many Branches: '{}' contains {} branching paths (threshold {}).",
                     func.name, branches, thresholds.too_many_branches
@@ -125,7 +121,6 @@ pub fn analyze_file_meso(file: &UFile, thresholds: &ThresholdConfig) -> Vec<Find
                 rule_id: "ai-slop-stub".into(),
                 layer: Layer::Meso,
                 severity: Severity::Warning,
-                impact_score: Severity::Warning.weight() + 2.0,
                 message: format!(
                     "AI deferral comment detected ('{}') at line {}.",
                     pat, comment.line
@@ -436,7 +431,6 @@ fn push_stub(
         rule_id: "ai-slop-stub".into(),
         layer: Layer::Meso,
         severity: Severity::Error,
-        impact_score: Severity::Error.weight() + 2.0,
         message: format!(
             "Unimplemented stub ({}) inside '{}' at line {}.",
             stub_kind, func_name, node.span.start_line

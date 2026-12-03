@@ -40,15 +40,6 @@ impl Severity {
         }
     }
 
-    pub fn weight(&self) -> f64 {
-        match self {
-            Severity::Critical => 12.0,
-            Severity::Error => 7.0,
-            Severity::Warning => 3.5,
-            Severity::Info => 1.0,
-        }
-    }
-
     pub fn sarif_level(&self) -> &'static str {
         match self {
             Severity::Critical | Severity::Error => "error",
@@ -80,7 +71,6 @@ pub struct Finding {
     pub rule_id: String,
     pub layer: Layer,
     pub severity: Severity,
-    pub impact_score: f64,
     pub message: String,
     pub fix_hint: String,
     pub location: Location,
@@ -107,28 +97,53 @@ pub struct FunctionMetrics {
     pub max_nesting: usize,
 }
 
-#[derive(Debug, Clone, Serialize, Deserialize)]
-pub struct LayerScores {
-    pub micro_cognitive_load: f64,
-    pub meso_procedural_debt: f64,
-    pub macro_modular_mirage: f64,
-    pub overall_debt: f64,
-    #[serde(skip_serializing_if = "Option::is_none")]
-    pub verification_tax: Option<f64>,
-}
-
+/// Exact order-statistic distribution over analyzed functions (zero heuristic weighting).
 #[derive(Debug, Clone, Default, Serialize, Deserialize)]
-pub struct ComplexityDistribution {
+pub struct Distribution {
+    pub sum: usize,
+    pub mean: f64,
     pub median: usize,
     pub p90: usize,
     pub p95: usize,
     pub max: usize,
 }
 
+/// Function-level software engineering metric distributions:
+/// - Cognitive Complexity (Campbell / SonarSource 2018; delegated to `cccc-rb` for Ruby)
+/// - McCabe Cyclomatic Complexity V(G) (McCabe 1976; delegated to `cccc-rb` for Ruby)
+/// - Control-flow nesting depth and effective non-comment lines
 #[derive(Debug, Clone, Default, Serialize, Deserialize)]
-pub struct ComplexitySummary {
-    pub cognitive: ComplexityDistribution,
-    pub cyclomatic: ComplexityDistribution,
+pub struct FunctionMetricsSummary {
+    pub cognitive_complexity: Distribution,
+    pub cyclomatic_complexity: Distribution,
+    pub nesting_depth: Distribution,
+    pub effective_lines: Distribution,
+}
+
+/// Exact module-graph, clone-cluster, and Git co-change counts (zero heuristic weighting).
+#[derive(Debug, Clone, Default, Serialize, Deserialize)]
+pub struct GraphMetricsSummary {
+    /// Total resolved internal directed dependency edges |E|
+    pub internal_edges: usize,
+    /// Circular module dependencies detected
+    pub dependency_cycles: usize,
+    /// Cross-layer circular dependencies (e.g. job <-> model)
+    pub cross_layer_cycles: usize,
+    /// Robert C. Martin Stable Dependencies Principle violations (I = Ce / (Ca + Ce))
+    pub sdp_violations: usize,
+    /// Cross-file Union-Find AST clone clusters (exact alpha-equivalent or Jaccard >= 0.85)
+    pub clone_clusters: usize,
+    /// Total functions participating in cross-file clone clusters
+    pub cloned_functions: usize,
+    /// Temporally coupled file pairs in recent Git history
+    pub cochange_pairs: usize,
+}
+
+#[derive(Debug, Clone, Default, Serialize, Deserialize)]
+pub struct DiffSummary {
+    pub findings_in_diff: usize,
+    pub by_layer: BTreeMap<String, usize>,
+    pub by_severity: BTreeMap<String, usize>,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -141,9 +156,11 @@ pub struct Summary {
     pub total_findings: usize,
     pub by_layer: BTreeMap<String, usize>,
     pub by_severity: BTreeMap<String, usize>,
-    pub complexity: ComplexitySummary,
-    pub scores: LayerScores,
-    pub grade: String,
+    pub by_rule: BTreeMap<String, usize>,
+    pub function_metrics: FunctionMetricsSummary,
+    pub graph_metrics: GraphMetricsSummary,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub diff: Option<DiffSummary>,
     pub status: String,
 }
 
@@ -200,18 +217,31 @@ pub struct CheckReport {
 pub struct BaselineSnapshot {
     pub created_at_epoch_s: u64,
     pub target: String,
-    pub scores: LayerScores,
     pub total_findings: usize,
     pub by_layer: BTreeMap<String, usize>,
+    pub by_severity: BTreeMap<String, usize>,
+    pub function_metrics: FunctionMetricsSummary,
+    pub graph_metrics: GraphMetricsSummary,
     pub finding_fingerprints: Vec<String>,
 }
 
+/// Exact deltas between current analysis and baseline snapshot (no heuristic weights).
 #[derive(Debug, Clone, Serialize, Deserialize)]
-pub struct ScoreDelta {
-    pub micro_cognitive_load: f64,
-    pub meso_procedural_debt: f64,
-    pub macro_modular_mirage: f64,
-    pub overall_debt: f64,
+pub struct MetricDelta {
+    pub total_findings: isize,
+    pub micro_findings: isize,
+    pub meso_findings: isize,
+    pub macro_findings: isize,
+    pub error_or_critical_findings: isize,
+    pub cognitive_sum: isize,
+    pub cognitive_max: isize,
+    pub cyclomatic_sum: isize,
+    pub cyclomatic_max: isize,
+    pub dependency_cycles: isize,
+    pub cross_layer_cycles: isize,
+    pub sdp_violations: isize,
+    pub clone_clusters: isize,
+    pub cloned_functions: isize,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -230,13 +260,13 @@ pub struct VerifyReport {
     pub version: String,
     pub decision: String, // "ACCEPT" | "REJECT"
     pub reasons: Vec<String>,
-    pub modular_mirage_gaming_detected: bool,
+    pub modular_mirage_regression_detected: bool,
     pub test_gate: VerifyCommandResult,
-    pub current_scores: LayerScores,
+    pub current_summary: Summary,
     #[serde(skip_serializing_if = "Option::is_none")]
-    pub baseline_scores: Option<LayerScores>,
+    pub baseline: Option<BaselineSnapshot>,
     #[serde(skip_serializing_if = "Option::is_none")]
-    pub delta: Option<ScoreDelta>,
+    pub delta: Option<MetricDelta>,
     pub remaining_findings: usize,
     pub next_actions: Vec<NextAction>,
     pub tail_summary: String,
