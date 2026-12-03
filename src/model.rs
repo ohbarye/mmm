@@ -19,6 +19,15 @@ impl Layer {
             Layer::Syntax => "syntax",
         }
     }
+
+    pub fn priority(&self) -> u8 {
+        match self {
+            Layer::Syntax => 4,
+            Layer::Macro => 3,
+            Layer::Micro => 2,
+            Layer::Meso => 1,
+        }
+    }
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash, Serialize, Deserialize)]

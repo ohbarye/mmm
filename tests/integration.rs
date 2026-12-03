@@ -877,6 +877,57 @@ end
     assert!(stderr.contains("MMM_FAIL:") && stderr.contains("severity>=error"), "stderr: {stderr}");
 }
 
+#[test]
+fn findings_sort_within_rule_without_cross_unit_comparison() {
+    let dir = TempDir::new().unwrap();
+    let root = dir.path();
+
+    // Create a 110-line error-level `long-method` (effective_lines = 110) alongside an error-level
+    // `assignment-in-condition` (Micro) and two `long-method` functions of different lengths (110 vs 95)
+    // so we verify:
+    // 1. Micro error appears before Meso error (never outranked by a larger line count across rules).
+    // 2. Within `long-method` errors, the longer method (110 lines) appears before the shorter (95 lines).
+    let mut long_body_110 = String::from("def huge_method(x)\n  total = 0\n");
+    for i in 0..108 {
+        long_body_110.push_str(&format!("  total += x + {i}\n"));
+    }
+    long_body_110.push_str("  total\nend\n");
+
+    let mut long_body_95 = String::from("def big_method(x)\n  total = 0\n");
+    for i in 0..93 {
+        long_body_95.push_str(&format!("  total += x + {i}\n"));
+    }
+    long_body_95.push_str("  total\nend\n");
+
+    let assign_fn = "def tricky(a)\n  if x = a\n    x\n  end\nend\n";
+
+    fs::write(
+        root.join("sample.rb"),
+        format!("{long_body_95}\n{long_body_110}\n{assign_fn}"),
+    )
+    .unwrap();
+
+    let out = run_mmm(&["check", root.to_str().unwrap(), "--no-git", "--lang", "ruby", "--limit", "50"]);
+    assert!(out.status.success(), "stderr: {}", String::from_utf8_lossy(&out.stderr));
+    let v: serde_json::Value = serde_json::from_slice(&out.stdout).unwrap();
+    let errors: Vec<&serde_json::Value> = v["findings"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .filter(|f| f["severity"] == "error")
+        .collect();
+
+    assert_eq!(errors.len(), 3, "expected 3 error findings, got: {errors:?}");
+    // Micro error (`assignment-in-condition`) must precede Meso errors (`long-method`)
+    assert_eq!(errors[0]["layer"], "micro");
+    assert_eq!(errors[0]["rule_id"], "assignment-in-condition");
+    // Within Meso `long-method`, 110-line method must precede 95-line method
+    assert_eq!(errors[1]["rule_id"], "long-method");
+    assert_eq!(errors[1]["location"]["symbol"], "huge_method");
+    assert_eq!(errors[2]["rule_id"], "long-method");
+    assert_eq!(errors[2]["location"]["symbol"], "big_method");
+}
+
 
 
 

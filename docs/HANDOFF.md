@@ -23,7 +23,7 @@ This document captures the current state, key design decisions, and prioritized 
 - **CI / Release Automation**:
   - `.github/workflows/ci.yml`: Runs `cargo test --locked` and `cargo build --release --locked` on Ubuntu + macOS.
   - `.github/workflows/release.yml`: Tag push (`v*`) builds and publishes prebuilt archives (`aarch64-apple-darwin`, `x86_64-unknown-linux-gnu`, `aarch64-unknown-linux-gnu`) + `SHA256SUMS.txt` to GitHub Releases.
-- **Test Status**: 10/10 integration tests passing in `tests/integration.rs` with zero compiler and clippy warnings.
+- **Test Status**: 11/11 integration tests passing in `tests/integration.rs` with zero compiler and clippy warnings.
 
 ---
 

@@ -353,10 +353,15 @@ pub fn run_analysis(target: &Path, opts: &AnalysisOptions) -> Result<AnalysisRes
         }
     }
 
+    // Sort strictly within each (in_diff, severity, layer, rule_id) bucket so raw metrics
+    // with incompatible units (e.g. effective_lines vs cognitive_complexity vs cluster_size)
+    // are never compared against each other.
     all_findings.sort_by(|a, b| {
         b.in_diff
             .cmp(&a.in_diff)
             .then_with(|| b.severity.rank().cmp(&a.severity.rank()))
+            .then_with(|| b.layer.priority().cmp(&a.layer.priority()))
+            .then_with(|| a.rule_id.cmp(&b.rule_id))
             .then_with(|| {
                 primary_metric_sort_key(b)
                     .partial_cmp(&primary_metric_sort_key(a))
