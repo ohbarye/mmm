@@ -1007,6 +1007,205 @@ fn declarative_data_tables_are_excluded_from_long_method() {
     );
 }
 
+#[test]
+fn git_history_tracks_renames_excludes_ridgepole_and_detects_churn_complexity_hotspots() {
+    let dir = TempDir::new().unwrap();
+    let root = dir.path();
+
+    let git = |args: &[&str]| {
+        let o = Command::new("git")
+            .args(args)
+            .current_dir(root)
+            .env("GIT_AUTHOR_NAME", "Tester")
+            .env("GIT_AUTHOR_EMAIL", "test@example.com")
+            .env("GIT_COMMITTER_NAME", "Tester")
+            .env("GIT_COMMITTER_EMAIL", "test@example.com")
+            .output()
+            .unwrap();
+        assert!(
+            o.status.success(),
+            "git {:?} failed: {}",
+            args,
+            String::from_utf8_lossy(&o.stderr)
+        );
+    };
+
+    git(&["init", "-b", "main"]);
+    fs::create_dir_all(root.join("app/services")).unwrap();
+    fs::create_dir_all(root.join("app/models")).unwrap();
+    fs::create_dir_all(root.join("db/schemata")).unwrap();
+
+    // Complex Ruby service (cognitive >= 15) that will be edited 3 times as legacy_engine.rb,
+    // renamed via `git mv` to billing_engine.rb, then edited 2 more times (= 5 total commits).
+    let complex_body = |n: usize| {
+        format!(
+            "class BillingEngine\n  def compute(a, b, c, d, e)\n    res = {n}\n    if a\n      if b\n        if c\n          if d\n            res += 1 if e\n          else\n            res -= 1\n          end\n        elsif d\n          res += 2\n        end\n      elsif c\n        res += 3\n      end\n    elsif b\n      res += 4\n    end\n    res\n  end\nend\n"
+        )
+    };
+
+    // 1..=3: legacy_engine.rb + simple_tag.rb + Ridgepole schema + co-changing alpha/beta
+    for i in 1..=3 {
+        fs::write(root.join("app/services/legacy_engine.rb"), complex_body(i)).unwrap();
+        fs::write(
+            root.join("app/models/simple_tag.rb"),
+            format!("class SimpleTag\n  def label\n    'v{i}'\n  end\nend\n"),
+        )
+        .unwrap();
+        fs::write(
+            root.join("db/schemata/simple_tags.schema.rb"),
+            format!("create_table :simple_tags do |t|\n  t.string :label, default: 'v{i}'\nend\n"),
+        )
+        .unwrap();
+        fs::write(
+            root.join("app/services/alpha.rb"),
+            format!("class Alpha\n  def run; {i}; end\nend\n"),
+        )
+        .unwrap();
+        fs::write(
+            root.join("app/services/beta.rb"),
+            format!("class Beta\n  def run; {i}; end\nend\n"),
+        )
+        .unwrap();
+        git(&["add", "."]);
+        git(&["commit", "-m", &format!("step {i}")]);
+    }
+
+    // Rename legacy_engine.rb -> billing_engine.rb (commit 4) and edit once more (commit 5)
+    git(&["mv", "app/services/legacy_engine.rb", "app/services/billing_engine.rb"]);
+    fs::write(
+        root.join("app/models/simple_tag.rb"),
+        "class SimpleTag\n  def label\n    'v4'\n  end\nend\n",
+    )
+    .unwrap();
+    git(&["add", "."]);
+    git(&["commit", "-m", "rename engine"]);
+
+    for i in 5..=6 {
+        fs::write(root.join("app/services/billing_engine.rb"), complex_body(i)).unwrap();
+        fs::write(
+            root.join("app/models/simple_tag.rb"),
+            format!("class SimpleTag\n  def label\n    'v{i}'\n  end\nend\n"),
+        )
+        .unwrap();
+        git(&["add", "."]);
+        git(&["commit", "-m", &format!("step {i}")]);
+    }
+
+    let out = run_mmm(&["check", root.to_str().unwrap(), "--layer", "macro", "--limit", "50"]);
+    assert!(out.status.success(), "stderr: {}", String::from_utf8_lossy(&out.stderr));
+    let v: serde_json::Value = serde_json::from_slice(&out.stdout).unwrap();
+    let findings = v["findings"].as_array().unwrap();
+
+    // 1. Ridgepole db/schemata/*.schema.rb must be excluded from production analysis
+    assert!(
+        !findings
+            .iter()
+            .any(|f| f["location"]["file"].as_str().unwrap_or("").contains("schemata")),
+        "Ridgepole schema files must be excluded by default: {findings:?}"
+    );
+
+    // 2. Churn x Complexity Hotspot must fire for renamed complex billing_engine.rb (>= 5 commits)
+    //    and MUST NOT fire for high-churn trivial simple_tag.rb (6 commits, 0 complexity)
+    let hotspots: Vec<&serde_json::Value> = findings
+        .iter()
+        .filter(|f| f["rule_id"] == "git-short-term-churn")
+        .collect();
+    assert_eq!(hotspots.len(), 1, "expected exactly 1 churn hotspot, got: {hotspots:?}");
+    assert_eq!(hotspots[0]["location"]["file"], "app/services/billing_engine.rb");
+    assert!(
+        hotspots[0]["metrics"]["recent_commits"].as_u64().unwrap() >= 5,
+        "rename tracking must preserve pre-rename commits: {:?}",
+        hotspots[0]["metrics"]
+    );
+    assert!(hotspots[0]["metrics"]["max_cognitive"].as_u64().unwrap() >= 15);
+    assert_eq!(v["summary"]["graph_metrics"]["churn_hotspots"], 1);
+
+    // 3. Co-change must emit Jaccard and Lift metrics for alpha.rb <-> beta.rb
+    let cochange = findings
+        .iter()
+        .find(|f| {
+            f["rule_id"] == "git-cochange-coupling"
+                && f["location"]["file"] == "app/services/alpha.rb"
+        })
+        .expect("expected git-cochange-coupling for alpha.rb <-> beta.rb");
+    assert!(cochange["metrics"]["jaccard"].as_f64().unwrap() >= 0.99);
+    assert!(cochange["metrics"]["lift"].as_f64().unwrap() >= 1.0);
+}
+
+#[test]
+fn condensed_package_graph_reports_martin_metrics_and_package_cycles_with_sample_edges() {
+    let dir = TempDir::new().unwrap();
+    let root = dir.path();
+
+    fs::create_dir_all(root.join("app/models")).unwrap();
+    fs::create_dir_all(root.join("app/jobs")).unwrap();
+    fs::create_dir_all(root.join("app/controllers")).unwrap();
+
+    // Reverse architectural leak: app/models/order.rb depends on app/jobs/sync_job.rb
+    fs::write(
+        root.join("app/models/order.rb"),
+        "class Order\n  def enqueue\n    SyncJob.perform_later(self)\n  end\nend\n",
+    )
+    .unwrap();
+    fs::write(
+        root.join("app/jobs/sync_job.rb"),
+        "class SyncJob\n  def perform(id)\n    Order.find(id)\n  end\nend\n",
+    )
+    .unwrap();
+    fs::write(
+        root.join("app/controllers/orders_controller.rb"),
+        "class OrdersController\n  def show\n    Order.all\n  end\nend\n",
+    )
+    .unwrap();
+
+    let out = run_mmm(&["check", root.to_str().unwrap(), "--no-git", "--lang", "ruby"]);
+    assert!(out.status.success(), "stderr: {}", String::from_utf8_lossy(&out.stderr));
+    let v: serde_json::Value = serde_json::from_slice(&out.stdout).unwrap();
+    let gm = &v["summary"]["graph_metrics"];
+
+    assert_eq!(gm["package_cycles_count"], 1);
+    let pkgs = gm["packages"].as_array().unwrap();
+    let models = pkgs
+        .iter()
+        .find(|p| p["package"] == "app/models")
+        .expect("app/models package metrics missing");
+    // 2 external files (sync_job.rb, orders_controller.rb) depend on app/models -> Ca = 2
+    // 1 internal file (order.rb) depends on external package (app/jobs) -> Ce = 1
+    assert_eq!(models["ca"], 2);
+    assert_eq!(models["ce"], 1);
+
+    let cycles = gm["package_cycles"].as_array().unwrap();
+    assert_eq!(cycles.len(), 1);
+    let cyc_pkgs: Vec<&str> = cycles[0]["packages"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .map(|s| s.as_str().unwrap())
+        .collect();
+    assert!(cyc_pkgs.contains(&"app/models"));
+    assert!(cyc_pkgs.contains(&"app/jobs"));
+
+    let edge_counts = cycles[0]["edge_counts"].as_array().unwrap();
+    let reverse = edge_counts
+        .iter()
+        .find(|e| e["from"] == "app/models" && e["to"] == "app/jobs")
+        .expect("expected app/models -> app/jobs edge summary");
+    assert_eq!(reverse["edges"], 1);
+    assert_eq!(
+        reverse["sample_edges"][0],
+        "app/models/order.rb -> app/jobs/sync_job.rb"
+    );
+
+    // Human output must render the condensed architectural summary
+    let human = run_mmm(&["check", root.to_str().unwrap(), "--no-git", "--lang", "ruby", "--human"]);
+    assert!(human.status.success());
+    let htxt = String::from_utf8_lossy(&human.stdout);
+    assert!(htxt.contains("Architectural Package Coupling"));
+    assert!(htxt.contains("Package-Level Dependency Cycles"));
+    assert!(htxt.contains("app/models/order.rb -> app/jobs/sync_job.rb"));
+}
+
+
 
 
 

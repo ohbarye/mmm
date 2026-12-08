@@ -31,7 +31,12 @@ pub struct CoChangePair {
     pub co_commits: usize,
     pub total_a: usize,
     pub total_b: usize,
+    /// Szymkiewicz-Simpson overlap / max confidence: co / min(total_a, total_b)
     pub coupling_ratio: f64,
+    /// Symmetric Jaccard index: co / (total_a + total_b - co)
+    pub jaccard: f64,
+    /// Association-rule Lift (Agrawal et al. 1993): (co * N) / (total_a * total_b)
+    pub lift: f64,
 }
 
 #[derive(Debug, Clone)]
@@ -129,6 +134,19 @@ fn parse_unified_diff(diff_text: &str, scope: &mut DiffScope) {
     }
 }
 
+fn resolve_rename(path: &str, rename_map: &HashMap<String, String>) -> String {
+    let mut cur = path;
+    let mut hops = 0usize;
+    while let Some(next) = rename_map.get(cur) {
+        cur = next.as_str();
+        hops += 1;
+        if hops > 32 {
+            break;
+        }
+    }
+    cur.to_string()
+}
+
 pub fn collect_git_history(root: &Path, max_commits: usize) -> Option<GitHistorySignals> {
     if !is_git_repo(root) {
         return None;
@@ -136,9 +154,13 @@ pub fn collect_git_history(root: &Path, max_commits: usize) -> Option<GitHistory
 
     let output = Command::new("git")
         .args([
+            "-c",
+            "core.quotepath=false",
             "log",
+            "--no-merges",
             &format!("-n{max_commits}"),
-            "--name-only",
+            "-M",
+            "--name-status",
             "--pretty=format:---COMMIT---",
         ])
         .current_dir(root)
@@ -150,17 +172,36 @@ pub fn collect_git_history(root: &Path, max_commits: usize) -> Option<GitHistory
     }
 
     let stdout = String::from_utf8_lossy(&output.stdout);
+    let mut rename_map: HashMap<String, String> = HashMap::new();
     let mut file_commits: BTreeMap<String, usize> = BTreeMap::new();
     let mut pair_commits: HashMap<(String, String), usize> = HashMap::new();
     let mut commits_scanned = 0usize;
 
     for block in stdout.split("---COMMIT---") {
-        let mut files: Vec<String> = block
-            .lines()
-            .map(str::trim)
-            .filter(|l| !l.is_empty())
-            .map(str::to_string)
-            .collect();
+        let mut files: Vec<String> = Vec::new();
+        for raw_line in block.lines() {
+            let line = raw_line.trim();
+            if line.is_empty() {
+                continue;
+            }
+            let mut parts = line.split('\t');
+            let Some(status) = parts.next() else {
+                continue;
+            };
+            if status.starts_with('R') {
+                if let (Some(old_path), Some(new_path)) = (parts.next(), parts.next()) {
+                    let canonical = resolve_rename(new_path.trim(), &rename_map);
+                    rename_map.insert(old_path.trim().to_string(), canonical.clone());
+                    files.push(canonical);
+                }
+            } else if status.starts_with('C') {
+                if let (_, Some(new_path)) = (parts.next(), parts.next()) {
+                    files.push(resolve_rename(new_path.trim(), &rename_map));
+                }
+            } else if let Some(path) = parts.next() {
+                files.push(resolve_rename(path.trim(), &rename_map));
+            }
+        }
         files.sort();
         files.dedup();
         if files.is_empty() {
@@ -168,10 +209,10 @@ pub fn collect_git_history(root: &Path, max_commits: usize) -> Option<GitHistory
         }
         commits_scanned += 1;
 
-        // Ignore huge mechanical commits (> 20 files) for co-change noise suppression
         for f in &files {
             *file_commits.entry(f.clone()).or_insert(0) += 1;
         }
+        // Ignore huge mechanical commits (> 20 files) for co-change noise suppression
         if files.len() <= 20 {
             for i in 0..files.len() {
                 for j in (i + 1)..files.len() {
@@ -183,15 +224,24 @@ pub fn collect_git_history(root: &Path, max_commits: usize) -> Option<GitHistory
     }
 
     let mut co_changes = Vec::new();
+    let n_f = commits_scanned.max(1) as f64;
     for ((a, b), co) in pair_commits {
         if co < 3 {
             continue;
         }
         let total_a = *file_commits.get(&a).unwrap_or(&co);
         let total_b = *file_commits.get(&b).unwrap_or(&co);
-        let denom = total_a.min(total_b).max(1) as f64;
-        let ratio = (co as f64) / denom;
-        if ratio >= 0.6 {
+        let denom_min = total_a.min(total_b).max(1) as f64;
+        let ratio = (co as f64) / denom_min;
+        let union_size = (total_a + total_b).saturating_sub(co).max(1) as f64;
+        let jaccard = (co as f64) / union_size;
+        let lift = ((co as f64) * n_f) / ((total_a.max(1) as f64) * (total_b.max(1) as f64));
+
+        // Symmetric Jaccard >= 0.5 eliminates asymmetric noise (e.g. a 3-commit file riding on a
+        // 20-commit hub). For repos with >= 20 scanned commits, Lift >= 2.0 confirms statistical
+        // co-change dependence above independent chance (Agrawal et al. 1993).
+        let lift_ok = commits_scanned < 20 || lift >= 2.0;
+        if jaccard >= 0.5 && lift_ok {
             co_changes.push(CoChangePair {
                 file_a: a,
                 file_b: b,
@@ -199,13 +249,20 @@ pub fn collect_git_history(root: &Path, max_commits: usize) -> Option<GitHistory
                 total_a,
                 total_b,
                 coupling_ratio: ratio,
+                jaccard,
+                lift,
             });
         }
     }
     co_changes.sort_by(|x, y| {
-        y.coupling_ratio
-            .partial_cmp(&x.coupling_ratio)
+        y.jaccard
+            .partial_cmp(&x.jaccard)
             .unwrap_or(std::cmp::Ordering::Equal)
+            .then_with(|| {
+                y.lift
+                    .partial_cmp(&x.lift)
+                    .unwrap_or(std::cmp::Ordering::Equal)
+            })
             .then_with(|| y.co_commits.cmp(&x.co_commits))
     });
 

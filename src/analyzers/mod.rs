@@ -302,20 +302,20 @@ pub fn run_analysis(target: &Path, opts: &AnalysisOptions) -> Result<AnalysisRes
         }
     }
 
-    // Macro layer (cross-file clones, Zeitwerk/import dependencies, Git co-change/churn)
+    // Macro layer (cross-file clones, Zeitwerk/import dependencies, condensed package graph, Git co-change/hotspots)
     let git_signals = if opts.use_git_history && canonical.is_dir() {
-        collect_git_history(&canonical, 250)
+        collect_git_history(&canonical, 500)
     } else {
         None
     };
-    let (macro_findings, internal_edges) = macro_layer::analyze_macro(
+    let macro_out = macro_layer::analyze_macro(
         &analyzed_files,
         &opts.config.thresholds,
         &opts.config.isolated_boundaries,
         git_signals.as_ref(),
         &inheritance,
     );
-    raw_findings.extend(macro_findings);
+    raw_findings.extend(macro_out.findings);
 
     // Apply ast-grep-style inline suppressions (`mmm-ignore`) and `[rules]` severity overrides
     let mut suppressed_findings = 0usize;
@@ -379,7 +379,12 @@ pub fn run_analysis(target: &Path, opts: &AnalysisOptions) -> Result<AnalysisRes
         }
     }
 
-    let graph_metrics = compute_graph_metrics(&all_findings, internal_edges);
+    let graph_metrics = compute_graph_metrics(
+        &all_findings,
+        macro_out.internal_edges,
+        macro_out.packages,
+        macro_out.package_cycles,
+    );
 
     let filtered_findings: Vec<Finding> = all_findings
         .iter()
@@ -555,8 +560,10 @@ fn is_default_excluded_non_prod(rel: &str) -> bool {
         || rel.starts_with("test/")
         || rel.starts_with("tests/")
         || rel.starts_with("db/migrate/")
+        || rel.starts_with("db/schemata/")
         || rel == "db/schema.rb"
         || rel == "db/seeds.rb"
+        || rel.ends_with(".schema.rb")
         || rel.contains("/spec/")
         || rel.contains("/__tests__/")
         || rel.ends_with("_spec.rb")
@@ -579,6 +586,7 @@ fn primary_metric_sort_key(f: &Finding) -> f64 {
         "effective_lines",
         "max_nesting_depth",
         "cluster_size",
+        "recent_commits",
         "count",
     ] {
         if let Some(v) = f.metrics.get(key).and_then(|v| v.as_f64()) {
@@ -593,7 +601,8 @@ fn primary_metric_sort_key(f: &Finding) -> f64 {
     }
     if let Some(v) = f
         .metrics
-        .get("coupling_ratio")
+        .get("jaccard")
+        .or_else(|| f.metrics.get("coupling_ratio"))
         .or_else(|| f.metrics.get("churn_ratio"))
         .and_then(|v| v.as_f64())
     {
@@ -602,9 +611,18 @@ fn primary_metric_sort_key(f: &Finding) -> f64 {
     0.0
 }
 
-fn compute_graph_metrics(findings: &[Finding], internal_edges: usize) -> GraphMetricsSummary {
+fn compute_graph_metrics(
+    findings: &[Finding],
+    internal_edges: usize,
+    packages: Vec<crate::model::PackageMetrics>,
+    package_cycles: Vec<crate::model::PackageCycleSummary>,
+) -> GraphMetricsSummary {
+    let package_cycles_count = package_cycles.len();
     let mut gm = GraphMetricsSummary {
         internal_edges,
+        package_cycles_count,
+        package_cycles,
+        packages,
         ..GraphMetricsSummary::default()
     };
     for f in findings {
@@ -628,6 +646,9 @@ fn compute_graph_metrics(findings: &[Finding], internal_edges: usize) -> GraphMe
             }
             "git-cochange-coupling" => {
                 gm.cochange_pairs += 1;
+            }
+            "git-short-term-churn" => {
+                gm.churn_hotspots += 1;
             }
             _ => {}
         }

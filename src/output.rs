@@ -331,14 +331,16 @@ pub fn render_check_human(report: &CheckReport) -> String {
     ));
     let gm = &s.graph_metrics;
     out.push_str(&format!(
-        "  macro      => edges={} cycles={} (cross_layer={}) sdp={} clone_clusters={} ({} fns) cochange={}\n",
+        "  macro      => edges={} cycles={} (cross_layer={}) pkg_cycles={} sdp={} clone_clusters={} ({} fns) cochange={} hotspots={}\n",
         gm.internal_edges,
         gm.dependency_cycles,
         gm.cross_layer_cycles,
+        gm.package_cycles_count,
         gm.sdp_violations,
         gm.clone_clusters,
         gm.cloned_functions,
         gm.cochange_pairs,
+        gm.churn_hotspots,
     ));
     if let Some(diff) = &s.diff {
         out.push_str(&format!(
@@ -347,6 +349,44 @@ pub fn render_check_human(report: &CheckReport) -> String {
             diff.by_severity.get("error").copied().unwrap_or(0),
             diff.by_severity.get("warning").copied().unwrap_or(0),
         ));
+    }
+
+    if !gm.packages.is_empty() {
+        out.push_str("\nArchitectural Package Coupling (top by edge activity):\n");
+        for p in gm.packages.iter().take(8) {
+            out.push_str(&format!(
+                "  - {:<24} files={:<4} Ca={:<4} Ce={:<4} I={:.2} (in={} out={})\n",
+                p.package, p.files, p.ca, p.ce, p.instability, p.incoming_edges, p.outgoing_edges
+            ));
+        }
+    }
+    if !gm.package_cycles.is_empty() {
+        out.push_str("\nPackage-Level Dependency Cycles (smallest reverse edges first):\n");
+        for (idx, cyc) in gm.package_cycles.iter().enumerate() {
+            out.push_str(&format!(
+                "  SCC #{} ({} packages): {}\n",
+                idx + 1,
+                cyc.packages.len(),
+                cyc.packages.join(", ")
+            ));
+            for e in cyc.edge_counts.iter().take(6) {
+                let sample = e
+                    .sample_edges
+                    .first()
+                    .map(|s| format!(" e.g. {s}"))
+                    .unwrap_or_default();
+                out.push_str(&format!(
+                    "    {} -> {}: {} edge(s){}\n",
+                    e.from, e.to, e.edges, sample
+                ));
+            }
+            if cyc.edge_counts.len() > 6 {
+                out.push_str(&format!(
+                    "    ... ({} more package edges)\n",
+                    cyc.edge_counts.len() - 6
+                ));
+            }
+        }
     }
 
     if !report.top_functions.is_empty() {
@@ -483,7 +523,7 @@ pub fn generate_schema_json() -> serde_json::Value {
         "tool": TOOL_NAME,
         "version": TOOL_VERSION,
         "design_principles": [
-            "Grounded SE & mathematical metrics only (McCabe Cyclomatic V(G), Campbell/Sonar Cognitive Complexity, Tarjan SCC cycle detection, Robert C. Martin SDP I = Ce/(Ca+Ce), exact Prefix-Filtered Jaccard AST similarity, exact counts and order-statistic distributions; no arbitrary synthetic scores or grades)",
+            "Grounded SE & mathematical metrics only (McCabe Cyclomatic V(G), Campbell/Sonar Cognitive Complexity, Tarjan SCC file & condensed package cycle detection, Robert C. Martin Ca/Ce/I SDP metrics, exact Prefix-Filtered Jaccard AST similarity, non-merge rename-tracked Git Jaccard+Lift co-change & Churn x Complexity hotspots, exact counts and order-statistic distributions; no arbitrary synthetic scores or grades)",
             "JSON-by-default (ANSI-free structured output; --compact, --human, --format simple|jsonl|sarif)",
             "Context-window protection (--limit 20, --offset pagination, -C source context)",
             "HATEOAS next_actions with typed params on every response",
@@ -599,7 +639,7 @@ description: Use the `mmm` CLI to detect and autonomously refactor Modular Mirag
    ```bash
    mmm check . --diff HEAD~1 --fail-on error
    ```
-   For cross-file complexity ranking (`cccc`-style; `summary.function_metrics` includes `sum`/`mean`/`median`/`p90`/`p95`/`max` rollups and `summary.graph_metrics` includes exact cycle/SDP/clone counts):
+   For cross-file complexity ranking (`cccc`-style; `summary.function_metrics` includes `sum`/`mean`/`median`/`p90`/`p95`/`max` rollups and `summary.graph_metrics` includes exact file/package cycle counts, condensed architectural package Ca/Ce/I coupling, SDP/clone counts, and Git co-change/hotspot counts):
    ```bash
    mmm check . --top-cognitive 10
    ```

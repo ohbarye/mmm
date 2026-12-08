@@ -129,6 +129,39 @@ pub struct FunctionMetricsSummary {
     pub effective_lines: Distribution,
 }
 
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct PackageEdgeSummary {
+    pub from: String,
+    pub to: String,
+    pub edges: usize,
+    /// Up to 3 concrete `"src_file -> dst_file"` edges for immediate cut-candidate inspection
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub sample_edges: Vec<String>,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct PackageMetrics {
+    pub package: String,
+    pub files: usize,
+    /// Robert C. Martin Afferent Coupling: distinct external files depending on this package
+    pub ca: usize,
+    /// Robert C. Martin Efferent Coupling: distinct internal files depending on external packages
+    pub ce: usize,
+    /// Instability I = Ce / (Ca + Ce)
+    pub instability: f64,
+    /// Total incoming cross-package directed file edges
+    pub incoming_edges: usize,
+    /// Total outgoing cross-package directed file edges
+    pub outgoing_edges: usize,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct PackageCycleSummary {
+    pub packages: Vec<String>,
+    /// Directed package-to-package edge counts inside this SCC, sorted ascending by edge count
+    pub edge_counts: Vec<PackageEdgeSummary>,
+}
+
 /// Exact module-graph, clone-cluster, and Git co-change counts (zero heuristic weighting).
 #[derive(Debug, Clone, Default, Serialize, Deserialize)]
 pub struct GraphMetricsSummary {
@@ -146,6 +179,17 @@ pub struct GraphMetricsSummary {
     pub cloned_functions: usize,
     /// Temporally coupled file pairs in recent Git history
     pub cochange_pairs: usize,
+    /// High-churn x high-complexity hotspot files in recent Git history
+    #[serde(default)]
+    pub churn_hotspots: usize,
+    /// Condensed architectural package SCCs of length >= 2
+    #[serde(default)]
+    pub package_cycles_count: usize,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub package_cycles: Vec<PackageCycleSummary>,
+    /// Condensed architectural package coupling & Robert C. Martin instability metrics
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub packages: Vec<PackageMetrics>,
 }
 
 #[derive(Debug, Clone, Default, Serialize, Deserialize)]
@@ -433,17 +477,17 @@ pub fn rule_catalog() -> Vec<RuleMeta> {
             id: "git-cochange-coupling",
             layer: "macro",
             default_severity: "warning",
-            title: "Temporal Coupling: High Git co-change ratio across files",
-            evidence: "Evolution Radar / Logical Coupling: files that always change together signal misplaced boundaries.",
+            title: "Temporal Coupling: Statistically dependent Git co-change pair (Jaccard >= 0.5, Lift >= 2.0)",
+            evidence: "Evolution Radar / Agrawal et al. (1993): symmetric Jaccard + Lift over non-merge rename-tracked history isolates genuine temporal coupling.",
             default_fix: "Co-locate the coupled responsibilities or introduce a clear contract separating them.",
         },
         RuleMeta {
             id: "git-short-term-churn",
             layer: "macro",
             default_severity: "info",
-            title: "High short-term Git churn hotspot",
-            evidence: "GitClear 2025: repeated short-term churn correlates with AI rework and defect density.",
-            default_fix: "Stabilize the module interface and add targeted tests before further edits.",
+            title: "Change-Complexity Hotspot: High recent Git churn intersecting elevated code complexity",
+            evidence: "Nagappan & Ball (ICSE 2005) / Tornhill: files combining top-decile commit churn with elevated Cognitive/Cyclomatic complexity carry the highest maintenance risk.",
+            default_fix: "Prioritize refactoring the most complex functions in this frequently modified file and add targeted tests.",
         },
     ]
 }

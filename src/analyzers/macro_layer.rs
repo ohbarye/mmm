@@ -1,7 +1,9 @@
 use crate::cache::CachedFileAnalysis;
 use crate::config::ThresholdConfig;
 use crate::git::GitHistorySignals;
-use crate::model::{Finding, Layer, Location, Severity};
+use crate::model::{
+    Finding, Layer, Location, PackageCycleSummary, PackageEdgeSummary, PackageMetrics, Severity,
+};
 use crate::uast::SourceLang;
 use globset::{Glob, GlobMatcher};
 use serde_json::json;
@@ -115,13 +117,20 @@ pub fn build_inheritance_index(files: &[CachedFileAnalysis]) -> InheritanceIndex
     }
 }
 
+pub struct MacroAnalysisOutput {
+    pub findings: Vec<Finding>,
+    pub internal_edges: usize,
+    pub packages: Vec<PackageMetrics>,
+    pub package_cycles: Vec<PackageCycleSummary>,
+}
+
 pub fn analyze_macro(
     files: &[CachedFileAnalysis],
     thresholds: &ThresholdConfig,
     isolated_boundaries: &[String],
     git_signals: Option<&GitHistorySignals>,
     inheritance: &InheritanceIndex,
-) -> (Vec<Finding>, usize) {
+) -> MacroAnalysisOutput {
     let mut findings = Vec::new();
     let mut seq = 0usize;
 
@@ -138,13 +147,22 @@ pub fn analyze_macro(
     let internal_edges: usize = graph.outgoing.values().map(BTreeSet::len).sum();
     detect_dependency_smells(files, &graph, inheritance, &mut seq, &mut findings);
 
-    // 3. Git Temporal Coupling (Co-change & Short-Term Churn)
+    // 2d. Condensed Architectural Package Graph (Robert C. Martin Ca/Ce/I + package-level Tarjan SCCs)
+    let (packages, package_cycles) =
+        compute_package_graph(files, &graph, isolated_boundaries, &boundary_matchers);
+
+    // 3. Git Temporal Coupling (Co-change with Jaccard+Lift & Churn x Complexity Hotspots)
     if let Some(git) = git_signals {
         let known_files: HashSet<&str> = files.iter().map(|f| f.rel_path.as_str()).collect();
-        detect_git_coupling(git, &known_files, &mut seq, &mut findings);
+        detect_git_coupling(git, files, thresholds, &known_files, &mut seq, &mut findings);
     }
 
-    (findings, internal_edges)
+    MacroAnalysisOutput {
+        findings,
+        internal_edges,
+        packages,
+        package_cycles,
+    }
 }
 
 struct FuncRef<'a> {
@@ -768,6 +786,13 @@ fn is_polymorphic_base_name(leaf: &str) -> bool {
 fn find_strongly_connected_components(
     outgoing: &BTreeMap<String, BTreeSet<String>>,
 ) -> Vec<Vec<String>> {
+    tarjan_sccs_impl(outgoing, true)
+}
+
+fn tarjan_sccs_impl(
+    outgoing: &BTreeMap<String, BTreeSet<String>>,
+    filter_ns_parent_child: bool,
+) -> Vec<Vec<String>> {
     let nodes: Vec<&str> = outgoing.keys().map(String::as_str).collect();
     let n = nodes.len();
     let node_to_idx: HashMap<&str, usize> = nodes
@@ -784,7 +809,7 @@ fn find_strongly_connected_components(
                 .map(|targets| {
                     targets
                         .iter()
-                        .filter(|dst| !is_namespace_parent_child(src, dst))
+                        .filter(|dst| !filter_ns_parent_child || !is_namespace_parent_child(src, dst))
                         .filter_map(|dst| node_to_idx.get(dst.as_str()).copied())
                         .collect()
                 })
@@ -1209,6 +1234,180 @@ fn detect_dependency_smells(
     }
 }
 
+/// Maps a file path to its condensed architectural package key:
+/// - If `--boundary` globs match, uses the boundary label.
+/// - Otherwise uses architectural depth-2 directories (`app/models`, `packs/billing`, `lib/foo`, `src/auth`),
+///   or top-level dir for shallow files (`lib/foo.rb` -> `lib`), or `.` for root files.
+fn architectural_package_key(
+    rel_path: &str,
+    isolated_boundaries: &[String],
+    boundary_matchers: &[GlobMatcher],
+) -> String {
+    for (pat, matcher) in isolated_boundaries.iter().zip(boundary_matchers.iter()) {
+        if matcher.is_match(rel_path) {
+            return pat
+                .trim_end_matches("/**")
+                .trim_end_matches("/*")
+                .trim_end_matches('/')
+                .to_string();
+        }
+    }
+    let parts: Vec<&str> = rel_path.split('/').collect();
+    if parts.len() <= 1 {
+        return ".".to_string();
+    }
+    if parts.len() == 2 {
+        return parts[0].to_string();
+    }
+    if matches!(parts[0], "app" | "packs" | "engines" | "packages" | "lib" | "src") {
+        format!("{}/{}", parts[0], parts[1])
+    } else if parts[0] == "config" {
+        "config".to_string()
+    } else {
+        format!("{}/{}", parts[0], parts[1])
+    }
+}
+
+/// Condenses the file-level dependency graph into architectural packages and computes
+/// exact Robert C. Martin package coupling metrics (Ca, Ce, I = Ce/(Ca+Ce)) and package-level Tarjan SCCs.
+fn compute_package_graph(
+    files: &[CachedFileAnalysis],
+    graph: &DepGraph,
+    isolated_boundaries: &[String],
+    boundary_matchers: &[GlobMatcher],
+) -> (Vec<PackageMetrics>, Vec<PackageCycleSummary>) {
+    let mut file_to_pkg: HashMap<&str, String> = HashMap::with_capacity(files.len());
+    let mut pkg_file_count: BTreeMap<String, usize> = BTreeMap::new();
+    for f in files {
+        let pkg = architectural_package_key(&f.rel_path, isolated_boundaries, boundary_matchers);
+        *pkg_file_count.entry(pkg.clone()).or_insert(0) += 1;
+        file_to_pkg.insert(f.rel_path.as_str(), pkg);
+    }
+
+    let mut pkg_outgoing: BTreeMap<String, BTreeSet<String>> = BTreeMap::new();
+    for pkg in pkg_file_count.keys() {
+        pkg_outgoing.entry(pkg.clone()).or_default();
+    }
+
+    let mut pkg_pair_edges: BTreeMap<(String, String), Vec<String>> = BTreeMap::new();
+    // Martin ASD (2002):
+    // Ca = distinct external files depending on files inside package P
+    // Ce = distinct internal files in package P depending on external files
+    let mut ca_external_files: BTreeMap<String, HashSet<&str>> = BTreeMap::new();
+    let mut ce_internal_files: BTreeMap<String, HashSet<&str>> = BTreeMap::new();
+    let mut incoming_edge_counts: BTreeMap<String, usize> = BTreeMap::new();
+    let mut outgoing_edge_counts: BTreeMap<String, usize> = BTreeMap::new();
+
+    for (src, targets) in &graph.outgoing {
+        let Some(src_pkg) = file_to_pkg.get(src.as_str()) else {
+            continue;
+        };
+        for dst in targets {
+            let Some(dst_pkg) = file_to_pkg.get(dst.as_str()) else {
+                continue;
+            };
+            if src_pkg == dst_pkg {
+                continue;
+            }
+            pkg_outgoing
+                .entry(src_pkg.clone())
+                .or_default()
+                .insert(dst_pkg.clone());
+            pkg_pair_edges
+                .entry((src_pkg.clone(), dst_pkg.clone()))
+                .or_default()
+                .push(format!("{src} -> {dst}"));
+            ca_external_files
+                .entry(dst_pkg.clone())
+                .or_default()
+                .insert(src.as_str());
+            ce_internal_files
+                .entry(src_pkg.clone())
+                .or_default()
+                .insert(src.as_str());
+            *incoming_edge_counts.entry(dst_pkg.clone()).or_insert(0) += 1;
+            *outgoing_edge_counts.entry(src_pkg.clone()).or_insert(0) += 1;
+        }
+    }
+
+    let mut packages: Vec<PackageMetrics> = pkg_file_count
+        .iter()
+        .filter_map(|(pkg, &file_cnt)| {
+            let ca = ca_external_files.get(pkg).map_or(0, HashSet::len);
+            let ce = ce_internal_files.get(pkg).map_or(0, HashSet::len);
+            let inc = incoming_edge_counts.get(pkg).copied().unwrap_or(0);
+            let out = outgoing_edge_counts.get(pkg).copied().unwrap_or(0);
+            if inc == 0 && out == 0 {
+                return None;
+            }
+            let instability = if ca + ce == 0 {
+                0.0
+            } else {
+                (((ce as f64) / ((ca + ce) as f64)) * 100.0).round() / 100.0
+            };
+            Some(PackageMetrics {
+                package: pkg.clone(),
+                files: file_cnt,
+                ca,
+                ce,
+                instability,
+                incoming_edges: inc,
+                outgoing_edges: out,
+            })
+        })
+        .collect();
+    packages.sort_by(|a, b| {
+        (b.incoming_edges + b.outgoing_edges)
+            .cmp(&(a.incoming_edges + a.outgoing_edges))
+            .then_with(|| a.package.cmp(&b.package))
+    });
+
+    let sccs = tarjan_sccs_impl(&pkg_outgoing, false);
+    let mut package_cycles: Vec<PackageCycleSummary> = Vec::new();
+    for scc in sccs {
+        if scc.len() < 2 {
+            continue;
+        }
+        let scc_set: HashSet<&str> = scc.iter().map(String::as_str).collect();
+        let mut edge_counts: Vec<PackageEdgeSummary> = pkg_pair_edges
+            .iter()
+            .filter(|((from, to), _)| {
+                scc_set.contains(from.as_str()) && scc_set.contains(to.as_str())
+            })
+            .map(|((from, to), edge_list)| {
+                let mut sorted_samples = edge_list.clone();
+                sorted_samples.sort();
+                sorted_samples.truncate(3);
+                PackageEdgeSummary {
+                    from: from.clone(),
+                    to: to.clone(),
+                    edges: edge_list.len(),
+                    sample_edges: sorted_samples,
+                }
+            })
+            .collect();
+        // Sort ascending by edge count so the smallest reverse edges (cut candidates) appear first
+        edge_counts.sort_by(|a, b| {
+            a.edges
+                .cmp(&b.edges)
+                .then_with(|| a.from.cmp(&b.from))
+                .then_with(|| a.to.cmp(&b.to))
+        });
+        package_cycles.push(PackageCycleSummary {
+            packages: scc,
+            edge_counts,
+        });
+    }
+    package_cycles.sort_by(|a, b| {
+        b.packages
+            .len()
+            .cmp(&a.packages.len())
+            .then_with(|| a.packages.cmp(&b.packages))
+    });
+
+    (packages, package_cycles)
+}
+
 fn is_test_pair(a: &str, b: &str) -> bool {
     let is_test = |p: &str| {
         p.starts_with("spec/")
@@ -1228,6 +1427,8 @@ fn is_test_pair(a: &str, b: &str) -> bool {
 
 fn detect_git_coupling(
     git: &GitHistorySignals,
+    files: &[CachedFileAnalysis],
+    thresholds: &ThresholdConfig,
     known_files: &HashSet<&str>,
     seq: &mut usize,
     findings: &mut Vec<Finding>,
@@ -1245,7 +1446,12 @@ fn detect_git_coupling(
         metrics.insert("co_commits".into(), json!(pair.co_commits));
         metrics.insert("total_commits_a".into(), json!(pair.total_a));
         metrics.insert("total_commits_b".into(), json!(pair.total_b));
-        metrics.insert("coupling_ratio".into(), json!((pair.coupling_ratio * 100.0).round() / 100.0));
+        metrics.insert("jaccard".into(), json!((pair.jaccard * 100.0).round() / 100.0));
+        metrics.insert(
+            "coupling_ratio".into(),
+            json!((pair.coupling_ratio * 100.0).round() / 100.0),
+        );
+        metrics.insert("lift".into(), json!((pair.lift * 10.0).round() / 10.0));
         metrics.insert("commits_scanned".into(), json!(git.commits_scanned));
 
         findings.push(Finding {
@@ -1254,11 +1460,12 @@ fn detect_git_coupling(
             layer: Layer::Macro,
             severity: Severity::Warning,
             message: format!(
-                "Temporal Coupling: '{}' and '{}' changed together in {}/{} commits ({:.0}% co-change).",
+                "Temporal Coupling: '{}' and '{}' co-changed in {} commits (Jaccard={:.2}, Lift={:.1}x, overlap={:.0}%).",
                 pair.file_a,
                 pair.file_b,
                 pair.co_commits,
-                pair.total_a.min(pair.total_b),
+                pair.jaccard,
+                pair.lift,
                 pair.coupling_ratio * 100.0
             ),
             fix_hint: format!(
@@ -1283,43 +1490,98 @@ fn detect_git_coupling(
         });
     }
 
+    // Change-Complexity Hotspot intersection (Nagappan & Ball ICSE 2005 / Tornhill):
+    // Combine top-decile commit churn (p90 across active analyzed files, >= 5 commits) with
+    // elevated Cognitive/Cyclomatic complexity so frequently edited simple files (e.g. routes) never fire.
     if git.commits_scanned >= 5 {
-        for (path, commits) in &git.file_churn_commits {
-            if !known_files.contains(path.as_str()) {
+        let mut file_complexity: HashMap<&str, (usize, usize, usize, usize)> = HashMap::new();
+        for f in files {
+            let max_cog = f.function_metrics.iter().map(|m| m.cognitive).max().unwrap_or(0);
+            let sum_cog: usize = f.function_metrics.iter().map(|m| m.cognitive).sum();
+            let max_cyc = f.function_metrics.iter().map(|m| m.cyclomatic).max().unwrap_or(0);
+            file_complexity.insert(f.rel_path.as_str(), (max_cog, sum_cog, max_cyc, f.functions_count));
+        }
+
+        let mut active_counts: Vec<usize> = git
+            .file_churn_commits
+            .iter()
+            .filter(|(p, c)| known_files.contains(p.as_str()) && **c > 0)
+            .map(|(_, &c)| c)
+            .collect();
+        active_counts.sort_unstable();
+        let active_count = active_counts.len();
+        let churn_p90 = if active_count == 0 {
+            0
+        } else {
+            let rank = (90 * active_count).div_ceil(100).clamp(1, active_count);
+            active_counts[rank - 1]
+        };
+
+        for (path, &commits) in &git.file_churn_commits {
+            if !known_files.contains(path.as_str()) || commits < 5 {
                 continue;
             }
-            let ratio = (*commits as f64) / (git.commits_scanned as f64);
-            if *commits >= 5 && ratio >= 0.4 {
-                *seq += 1;
-                let mut metrics = BTreeMap::new();
-                metrics.insert("recent_commits".into(), json!(commits));
-                metrics.insert("commits_scanned".into(), json!(git.commits_scanned));
-                metrics.insert("churn_ratio".into(), json!((ratio * 100.0).round() / 100.0));
-                findings.push(Finding {
-                    id: format!("macro-churn-{}", *seq),
-                    rule_id: "git-short-term-churn".into(),
-                    layer: Layer::Macro,
-                    severity: Severity::Info,
-                    message: format!(
-                        "High Short-Term Churn: '{}' was modified in {}/{} recent commits ({:.0}%).",
-                        path, commits, git.commits_scanned, ratio * 100.0
-                    ),
-                    fix_hint: format!(
-                        "Stabilize '{}' by clarifying its responsibilities and adding regression tests before further AI iterations.",
-                        path
-                    ),
-                    location: Location {
-                        file: path.clone(),
-                        start_line: 1,
-                        end_line: 1,
-                        symbol: None,
-                    },
-                    related_locations: Vec::new(),
-                    metrics,
-                    context: Vec::new(),
-                    in_diff: false,
-                });
+            let ratio = (commits as f64) / (git.commits_scanned as f64);
+            let high_churn = if active_count < 10 {
+                ratio >= 0.4
+            } else {
+                commits >= churn_p90
+            };
+            if !high_churn {
+                continue;
             }
+            let (max_cog, sum_cog, max_cyc, fn_cnt) = file_complexity
+                .get(path.as_str())
+                .copied()
+                .unwrap_or((0, 0, 0, 0));
+            let single_fn_complex = max_cog >= thresholds.max_cognitive
+                || max_cyc >= thresholds.max_cyclomatic;
+            let aggregate_complex = sum_cog >= thresholds.max_cognitive.saturating_mul(2);
+            if !single_fn_complex && !aggregate_complex {
+                continue;
+            }
+
+            *seq += 1;
+            let mut metrics = BTreeMap::new();
+            metrics.insert("recent_commits".into(), json!(commits));
+            metrics.insert("commits_scanned".into(), json!(git.commits_scanned));
+            metrics.insert("churn_p90".into(), json!(churn_p90));
+            metrics.insert("churn_ratio".into(), json!((ratio * 100.0).round() / 100.0));
+            metrics.insert("max_cognitive".into(), json!(max_cog));
+            metrics.insert("sum_cognitive".into(), json!(sum_cog));
+            metrics.insert("max_cyclomatic".into(), json!(max_cyc));
+            metrics.insert("functions_count".into(), json!(fn_cnt));
+
+            let severity = if single_fn_complex {
+                Severity::Warning
+            } else {
+                Severity::Info
+            };
+
+            findings.push(Finding {
+                id: format!("macro-churn-{}", *seq),
+                rule_id: "git-short-term-churn".into(),
+                layer: Layer::Macro,
+                severity,
+                message: format!(
+                    "Change-Complexity Hotspot: '{}' changed in {}/{} non-merge commits (p90={}) with max_cognitive={}, sum_cognitive={}, max_cyclomatic={}.",
+                    path, commits, git.commits_scanned, churn_p90, max_cog, sum_cog, max_cyc
+                ),
+                fix_hint: format!(
+                    "Prioritize simplifying the highest-complexity methods in '{}' and guard them with targeted tests before further changes.",
+                    path
+                ),
+                location: Location {
+                    file: path.clone(),
+                    start_line: 1,
+                    end_line: 1,
+                    symbol: None,
+                },
+                related_locations: Vec::new(),
+                metrics,
+                context: Vec::new(),
+                in_diff: false,
+            });
         }
     }
 }

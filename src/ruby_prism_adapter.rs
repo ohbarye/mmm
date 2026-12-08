@@ -6,11 +6,13 @@ use cccc_core::report::FunctionReport;
 use ruby_prism::{
     AndNode, ArrayNode, BeginNode, BlockNode, CallNode, CaseMatchNode, CaseNode, ClassNode,
     ConstantPathNode, ConstantReadNode, DefNode, ElseNode, FloatNode, ForNode, HashNode, IfNode,
-    InNode, InstanceVariableReadNode, InstanceVariableWriteNode, IntegerNode,
-    InterpolatedStringNode, LambdaNode, LocalVariableAndWriteNode, LocalVariableOperatorWriteNode,
-    LocalVariableOrWriteNode, LocalVariableReadNode, LocalVariableWriteNode, ModuleNode,
-    Node as PrismNode, OrNode, ParenthesesNode, RescueModifierNode, RescueNode, ReturnNode,
-    StringNode, SymbolNode, UnlessNode, UntilNode, Visit, WhenNode, WhileNode, parse,
+    InNode, InstanceVariableAndWriteNode, InstanceVariableOperatorWriteNode,
+    InstanceVariableOrWriteNode, InstanceVariableReadNode, InstanceVariableTargetNode,
+    InstanceVariableWriteNode, IntegerNode, InterpolatedStringNode, LambdaNode,
+    LocalVariableAndWriteNode, LocalVariableOperatorWriteNode, LocalVariableOrWriteNode,
+    LocalVariableReadNode, LocalVariableWriteNode, ModuleNode, Node as PrismNode, OrNode,
+    ParenthesesNode, RescueModifierNode, RescueNode, ReturnNode, StringNode, SymbolNode,
+    UnlessNode, UntilNode, Visit, WhenNode, WhileNode, parse,
 };
 use std::collections::{HashMap, HashSet};
 use std::path::Path;
@@ -1014,6 +1016,91 @@ impl<'pr> Visit<'pr> for PrismUastBuilder<'_> {
             text_snippet: None,
             field_name: None,
             children,
+        });
+    }
+
+    fn visit_instance_variable_or_write_node(&mut self, node: &InstanceVariableOrWriteNode<'pr>) {
+        let loc = node.location();
+        let name = String::from_utf8_lossy(node.name().as_slice()).into_owned();
+        let nloc = node.name_loc();
+        let mut children = vec![UNode {
+            kind: UKind::Identifier,
+            raw_kind: "instance_variable".into(),
+            span: self.span_of(nloc.start() as usize, nloc.end() as usize),
+            text_snippet: Some(name),
+            field_name: Some("left".into()),
+            children: Vec::new(),
+        }];
+        children.extend(self.collect(|b| b.visit(&node.value())));
+        self.emit(UNode {
+            kind: UKind::AssignmentExpr,
+            raw_kind: "operator_assignment".into(),
+            span: self.span_of(loc.start() as usize, loc.end() as usize),
+            text_snippet: None,
+            field_name: None,
+            children,
+        });
+    }
+
+    fn visit_instance_variable_and_write_node(&mut self, node: &InstanceVariableAndWriteNode<'pr>) {
+        let loc = node.location();
+        let name = String::from_utf8_lossy(node.name().as_slice()).into_owned();
+        let nloc = node.name_loc();
+        let mut children = vec![UNode {
+            kind: UKind::Identifier,
+            raw_kind: "instance_variable".into(),
+            span: self.span_of(nloc.start() as usize, nloc.end() as usize),
+            text_snippet: Some(name),
+            field_name: Some("left".into()),
+            children: Vec::new(),
+        }];
+        children.extend(self.collect(|b| b.visit(&node.value())));
+        self.emit(UNode {
+            kind: UKind::AssignmentExpr,
+            raw_kind: "operator_assignment".into(),
+            span: self.span_of(loc.start() as usize, loc.end() as usize),
+            text_snippet: None,
+            field_name: None,
+            children,
+        });
+    }
+
+    fn visit_instance_variable_operator_write_node(
+        &mut self,
+        node: &InstanceVariableOperatorWriteNode<'pr>,
+    ) {
+        let loc = node.location();
+        let name = String::from_utf8_lossy(node.name().as_slice()).into_owned();
+        let nloc = node.name_loc();
+        let mut children = vec![UNode {
+            kind: UKind::Identifier,
+            raw_kind: "instance_variable".into(),
+            span: self.span_of(nloc.start() as usize, nloc.end() as usize),
+            text_snippet: Some(name),
+            field_name: Some("left".into()),
+            children: Vec::new(),
+        }];
+        children.extend(self.collect(|b| b.visit(&node.value())));
+        self.emit(UNode {
+            kind: UKind::AssignmentExpr,
+            raw_kind: "operator_assignment".into(),
+            span: self.span_of(loc.start() as usize, loc.end() as usize),
+            text_snippet: None,
+            field_name: None,
+            children,
+        });
+    }
+
+    fn visit_instance_variable_target_node(&mut self, node: &InstanceVariableTargetNode<'pr>) {
+        let loc = node.location();
+        let name = String::from_utf8_lossy(node.name().as_slice()).into_owned();
+        self.emit(UNode {
+            kind: UKind::Identifier,
+            raw_kind: "instance_variable".into(),
+            span: self.span_of(loc.start() as usize, loc.end() as usize),
+            text_snippet: Some(name),
+            field_name: None,
+            children: Vec::new(),
         });
     }
 
