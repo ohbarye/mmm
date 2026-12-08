@@ -417,9 +417,9 @@ pub fn rule_catalog() -> Vec<RuleMeta> {
             id: "dependency-cycle",
             layer: "macro",
             default_severity: "error",
-            title: "Modular Mirage: Circular module dependency (Rails layer-aware; model<->model downgraded to info)",
-            evidence: "Cross-layer or non-model cyclic imports indicate entangled responsibilities split artificially across files.",
-            default_fix: "Break the cycle by extracting shared domain types or merging artificially split files.",
+            title: "Modular Mirage: Circular module dependency via Tarjan SCC (Rails layer-aware; model-only SCCs downgraded to info)",
+            evidence: "Strongly connected components of length >= 2 (Tarjan 1972) indicate entangled responsibilities across files.",
+            default_fix: "Break the cycle by inverting cross-layer edges or extracting shared domain contracts.",
         },
         RuleMeta {
             id: "scattered-functionality",

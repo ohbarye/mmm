@@ -10,7 +10,8 @@ pub fn analyze_file_meso(file: &UFile, thresholds: &ThresholdConfig) -> Vec<Find
 
     for func in &file.functions {
         // 1. Long Method (arXiv:2605.02741 single-file LLM signature)
-        if func.effective_lines >= thresholds.long_method_lines {
+        // Skip purely declarative data tables / single-expression literal/schema definitions with zero control flow.
+        if func.effective_lines >= thresholds.long_method_lines && !func.is_declarative_data {
             seq += 1;
             let sev = if func.effective_lines >= thresholds.long_method_lines + 40 {
                 Severity::Error

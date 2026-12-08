@@ -483,7 +483,7 @@ pub fn generate_schema_json() -> serde_json::Value {
         "tool": TOOL_NAME,
         "version": TOOL_VERSION,
         "design_principles": [
-            "Grounded SE & mathematical metrics only (McCabe Cyclomatic V(G), Campbell/Sonar Cognitive Complexity, Robert C. Martin SDP I = Ce/(Ca+Ce), Jaccard AST similarity, exact counts and order-statistic distributions; no arbitrary synthetic scores or grades)",
+            "Grounded SE & mathematical metrics only (McCabe Cyclomatic V(G), Campbell/Sonar Cognitive Complexity, Tarjan SCC cycle detection, Robert C. Martin SDP I = Ce/(Ca+Ce), exact Prefix-Filtered Jaccard AST similarity, exact counts and order-statistic distributions; no arbitrary synthetic scores or grades)",
             "JSON-by-default (ANSI-free structured output; --compact, --human, --format simple|jsonl|sarif)",
             "Context-window protection (--limit 20, --offset pagination, -C source context)",
             "HATEOAS next_actions with typed params on every response",

@@ -4,13 +4,13 @@ use crate::uast::{
 };
 use cccc_core::report::FunctionReport;
 use ruby_prism::{
-    AndNode, BeginNode, BlockNode, CallNode, CaseMatchNode, CaseNode, ClassNode, ConstantPathNode,
-    ConstantReadNode, DefNode, ElseNode, FloatNode, ForNode, IfNode, InNode, InstanceVariableReadNode,
-    InstanceVariableWriteNode, IntegerNode, LambdaNode, LocalVariableAndWriteNode,
-    LocalVariableOperatorWriteNode, LocalVariableOrWriteNode, LocalVariableReadNode,
-    LocalVariableWriteNode, ModuleNode, Node as PrismNode, OrNode, ParenthesesNode,
-    RescueModifierNode, RescueNode, ReturnNode, StringNode, SymbolNode, UnlessNode, UntilNode,
-    Visit, WhenNode, WhileNode, parse,
+    AndNode, ArrayNode, BeginNode, BlockNode, CallNode, CaseMatchNode, CaseNode, ClassNode,
+    ConstantPathNode, ConstantReadNode, DefNode, ElseNode, FloatNode, ForNode, HashNode, IfNode,
+    InNode, InstanceVariableReadNode, InstanceVariableWriteNode, IntegerNode,
+    InterpolatedStringNode, LambdaNode, LocalVariableAndWriteNode, LocalVariableOperatorWriteNode,
+    LocalVariableOrWriteNode, LocalVariableReadNode, LocalVariableWriteNode, ModuleNode,
+    Node as PrismNode, OrNode, ParenthesesNode, RescueModifierNode, RescueNode, ReturnNode,
+    StringNode, SymbolNode, UnlessNode, UntilNode, Visit, WhenNode, WhileNode, parse,
 };
 use std::collections::{HashMap, HashSet};
 use std::path::Path;
@@ -397,6 +397,16 @@ impl<'pr> Visit<'pr> for PrismUastBuilder<'_> {
             (method_name, "method")
         };
 
+        let stmt_count = node.body().map_or(0, |b| {
+            if let Some(stmts) = b.as_statements_node() {
+                stmts.body().len()
+            } else if let Some(begin) = b.as_begin_node() {
+                begin.statements().map_or(0, |s| s.body().len())
+            } else {
+                1
+            }
+        });
+
         let body_children = self.collect(|b| {
             if let Some(body) = node.body() {
                 b.visit(&body);
@@ -412,7 +422,7 @@ impl<'pr> Visit<'pr> for PrismUastBuilder<'_> {
             kind: UKind::Block,
             raw_kind: "body_statement".into(),
             span: body_span,
-            text_snippet: None,
+            text_snippet: Some(format!("stmts:{stmt_count}")),
             field_name: Some("body".into()),
             children: body_children,
         };
@@ -1204,12 +1214,75 @@ impl<'pr> Visit<'pr> for PrismUastBuilder<'_> {
         });
     }
 
+    fn visit_hash_node(&mut self, node: &HashNode<'pr>) {
+        let loc = node.location();
+        let children = self.collect(|b| {
+            for elem in &node.elements() {
+                b.visit(&elem);
+            }
+        });
+        self.emit(UNode {
+            kind: UKind::Other,
+            raw_kind: "hash_literal".into(),
+            span: self.span_of(loc.start() as usize, loc.end() as usize),
+            text_snippet: None,
+            field_name: None,
+            children,
+        });
+    }
+
+    fn visit_array_node(&mut self, node: &ArrayNode<'pr>) {
+        let loc = node.location();
+        let children = self.collect(|b| {
+            for elem in &node.elements() {
+                b.visit(&elem);
+            }
+        });
+        self.emit(UNode {
+            kind: UKind::Other,
+            raw_kind: "array_literal".into(),
+            span: self.span_of(loc.start() as usize, loc.end() as usize),
+            text_snippet: None,
+            field_name: None,
+            children,
+        });
+    }
+
+    fn visit_interpolated_string_node(&mut self, node: &InterpolatedStringNode<'pr>) {
+        let loc = node.location();
+        // For heredocs (`<<~SQL ... SQL`), `location()` covers only the opening tag while
+        // `closing_loc()` points to the closing delimiter line.
+        let end_off = node
+            .closing_loc()
+            .map(|c| c.end())
+            .unwrap_or(loc.end())
+            .max(loc.end());
+        let children = self.collect(|b| {
+            for part in &node.parts() {
+                b.visit(&part);
+            }
+        });
+        self.emit(UNode {
+            kind: UKind::Other,
+            raw_kind: "heredoc_string".into(),
+            span: self.span_of(loc.start() as usize, end_off as usize),
+            text_snippet: None,
+            field_name: None,
+            children,
+        });
+    }
+
     fn visit_string_node(&mut self, node: &StringNode<'pr>) {
         let loc = node.location();
+        let end_off = node
+            .closing_loc()
+            .map(|c| c.end())
+            .unwrap_or(loc.end())
+            .max(loc.end());
         self.emit(UNode {
             kind: UKind::Literal,
             raw_kind: "string".into(),
-            span: self.span_of(loc.start() as usize, loc.end() as usize),
+            span: self.span_of(loc.start() as usize, end_off as usize),
             text_snippet: None,
             field_name: None,
             children: Vec::new(),

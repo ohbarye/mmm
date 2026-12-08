@@ -683,16 +683,16 @@ end
     )
     .unwrap();
 
-    // 3. Rails dependency-cycle:
+    // 3. Rails dependency-cycle (Tarjan SCC):
     //    - Parent <-> child namespace (`billing/order.rb` <-> `billing/order/validator.rb`) => excluded
-    //    - Same-layer `model <-> model` (`billing/order.rb` <-> `billing/payment.rb`) => downgraded to `info`
-    //    - Cross-layer `model <-> job` (`billing/payment.rb` <-> `jobs/sync_payment_job.rb`) => kept at `error`
+    //    - Same-layer `model <-> model` (`billing/order.rb` <-> `billing/invoice.rb`) => downgraded to `info`
+    //    - Cross-layer 3-node cycle (`billing/payment.rb` -> `jobs/sync_payment_job.rb` -> `billing/receipt.rb` -> `billing/payment.rb`) => `error`
     fs::write(
         root.join("app/models/billing/order.rb"),
         r#"module Billing
   class Order < ApplicationRecord
     def validate_all
-      Billing::Order::Validator.new(self).valid? && Billing::Payment.for_order(self)
+      Billing::Order::Validator.new(self).valid? && Billing::Invoice.for_order(self)
     end
   end
 end
@@ -714,11 +714,24 @@ end
     .unwrap();
 
     fs::write(
+        root.join("app/models/billing/invoice.rb"),
+        r#"module Billing
+  class Invoice < ApplicationRecord
+    def self.for_order(order)
+      order.is_a?(Billing::Order)
+    end
+  end
+end
+"#,
+    )
+    .unwrap();
+
+    fs::write(
         root.join("app/models/billing/payment.rb"),
         r#"module Billing
   class Payment < ApplicationRecord
-    def self.for_order(order)
-      SyncPaymentJob.perform_later(order.id) if order.is_a?(Billing::Order)
+    def sync!
+      SyncPaymentJob.perform_later(id)
     end
   end
 end
@@ -730,7 +743,20 @@ end
         root.join("app/jobs/sync_payment_job.rb"),
         r#"class SyncPaymentJob < ApplicationJob
   def perform(id)
-    Billing::Payment.find(id)
+    Billing::Receipt.issue_for(id)
+  end
+end
+"#,
+    )
+    .unwrap();
+
+    fs::write(
+        root.join("app/models/billing/receipt.rb"),
+        r#"module Billing
+  class Receipt < ApplicationRecord
+    def self.issue_for(id)
+      Billing::Payment.find(id)
+    end
   end
 end
 "#,
@@ -852,9 +878,16 @@ end
     let cross_cycle = cycle_findings
         .iter()
         .find(|f| f["message"].as_str().unwrap_or("").contains("sync_payment_job.rb"))
-        .expect("expected cross-layer job<->model cycle");
+        .expect("expected 3-node cross-layer job<->model SCC");
     assert_eq!(cross_cycle["severity"], "error");
     assert_eq!(cross_cycle["metrics"]["cross_layer"], true);
+    assert_eq!(cross_cycle["metrics"]["cycle_length"], 3);
+    assert!(
+        !cross_cycle["metrics"]["cross_layer_edges"]
+            .as_array()
+            .unwrap()
+            .is_empty()
+    );
 
     // 4. No scattered-functionality false positives on polymorphic tools or ApplicationRecord
     assert!(
@@ -926,6 +959,52 @@ fn findings_sort_within_rule_without_cross_unit_comparison() {
     assert_eq!(errors[1]["location"]["symbol"], "huge_method");
     assert_eq!(errors[2]["rule_id"], "long-method");
     assert_eq!(errors[2]["location"]["symbol"], "big_method");
+}
+
+#[test]
+fn declarative_data_tables_are_excluded_from_long_method() {
+    let dir = TempDir::new().unwrap();
+    let root = dir.path();
+
+    // 1. 65-line declarative hash lookup table (0 control flow, 1 statement) -> excluded from long-method
+    let mut hash_map = String::from("class Registry\n  def error_map\n    {\n");
+    for i in 0..62 {
+        hash_map.push_str(&format!("      'Err{i}' => :code_{i},\n"));
+    }
+    hash_map.push_str("    }\n  end\n\n");
+
+    // 2. 65-line SQL heredoc query (0 control flow, heredoc spans > 70% of lines) -> excluded from long-method
+    hash_map.push_str("  def report_sql(limit)\n    sql = <<~SQL\n      SELECT id\n");
+    for i in 0..60 {
+        hash_map.push_str(&format!("        , col_{i}\n"));
+    }
+    hash_map.push_str("      FROM items\n      LIMIT ?\n    SQL\n    [sql, limit]\n  end\n\n");
+
+    // 3. 60-line procedural method (many sequential statements) -> MUST still trigger long-method
+    hash_map.push_str("  def procedural_work(x)\n    acc = 0\n");
+    for i in 0..58 {
+        hash_map.push_str(&format!("    acc += x + {i}\n"));
+    }
+    hash_map.push_str("    acc\n  end\nend\n");
+
+    fs::write(root.join("registry.rb"), hash_map).unwrap();
+
+    let out = run_mmm(&["check", root.to_str().unwrap(), "--no-git", "--lang", "ruby", "--limit", "50"]);
+    assert!(out.status.success(), "stderr: {}", String::from_utf8_lossy(&out.stderr));
+    let v: serde_json::Value = serde_json::from_slice(&out.stdout).unwrap();
+    let long_methods: Vec<&str> = v["findings"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .filter(|f| f["rule_id"] == "long-method")
+        .filter_map(|f| f["location"]["symbol"].as_str())
+        .collect();
+
+    assert_eq!(
+        long_methods,
+        vec!["procedural_work"],
+        "only procedural_work should be flagged as long-method, got: {long_methods:?}"
+    );
 }
 
 

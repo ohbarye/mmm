@@ -142,6 +142,7 @@ pub struct UFunction {
     pub effective_lines: usize,
     pub ast_node_count: usize,
     pub has_control_flow: bool,
+    pub is_declarative_data: bool,
     pub normalized_hash: u64,
     pub body_fingerprint_tokens: Vec<String>,
     pub node: UNode,
@@ -731,6 +732,7 @@ pub fn extract_functions_from_root(node: &UNode, source: &str, out: &mut Vec<UFu
         tokens.hash(&mut hasher);
         let normalized_hash = hasher.finish();
         let has_control_flow = node_has_control_flow(body);
+        let is_declarative_data = !has_control_flow && is_declarative_data_body(body, &node.span);
 
         out.push(UFunction {
             name,
@@ -738,6 +740,7 @@ pub fn extract_functions_from_root(node: &UNode, source: &str, out: &mut Vec<UFu
             effective_lines,
             ast_node_count,
             has_control_flow,
+            is_declarative_data,
             normalized_hash,
             body_fingerprint_tokens: tokens,
             node: node.clone(),
@@ -746,6 +749,58 @@ pub fn extract_functions_from_root(node: &UNode, source: &str, out: &mut Vec<UFu
     for child in &node.children {
         extract_functions_from_root(child, source, out);
     }
+}
+
+fn is_declarative_data_body(body: &UNode, func_span: &Span) -> bool {
+    let total_lines = func_span.end_line.saturating_sub(func_span.start_line) + 1;
+    if total_lines < 10 {
+        return false;
+    }
+
+    // 1. Single-statement body returning a data literal or declarative schema (e.g. Hash map, Array, heredoc, params.permit)
+    if let Some(stmt_count) = body
+        .text_snippet
+        .as_deref()
+        .and_then(|s| s.strip_prefix("stmts:"))
+        .and_then(|n| n.parse::<usize>().ok())
+    {
+        if stmt_count <= 1 {
+            return true;
+        }
+    } else if body.kind == UKind::Block && body.children.len() <= 1 {
+        return true;
+    }
+
+    // 2. A single data literal (Hash/Array/Object/String/Heredoc) accounts for >= 70% of the function's lines
+    let max_lit_span = max_data_literal_line_span(body);
+    max_lit_span * 10 >= total_lines * 7
+}
+
+fn max_data_literal_line_span(node: &UNode) -> usize {
+    let is_data_literal = matches!(
+        node.raw_kind.as_str(),
+        "hash_literal"
+            | "array_literal"
+            | "heredoc_string"
+            | "string"
+            | "template_string"
+            | "object"
+            | "array"
+            | "dictionary"
+            | "list"
+    );
+    let self_span = if is_data_literal {
+        node.span.end_line.saturating_sub(node.span.start_line) + 1
+    } else {
+        0
+    };
+    let child_max = node
+        .children
+        .iter()
+        .map(max_data_literal_line_span)
+        .max()
+        .unwrap_or(0);
+    self_span.max(child_max)
 }
 
 fn node_has_control_flow(node: &UNode) -> bool {

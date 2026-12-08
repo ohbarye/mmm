@@ -31,8 +31,8 @@ Traditional complexity tools (like `cccc`) excel at single-function metrics, and
 - `long-method`, `too-many-branches`, `ai-slop-stub` (`todo!()`, `NotImplementedError` outside abstract `base.rb`, `throw new Error("not implemented")`, deferral comments)
 
 ### 3. Macro Layer — Modular Mirage & Temporal Coupling
-- `cross-file-duplicate-ast`: Union-Find clustered normalized AST clone detection across files (α-renames local variables while preserving method calls, constants, and Ruby symbols; supports `--boundary` to respect intentional domain boundaries)
-- `dependency-cycle`: Circular dependencies via explicit imports **and Rails Zeitwerk constant references**
+- `cross-file-duplicate-ast`: Union-Find clustered normalized AST clone detection across files via exact Prefix-Filtered Jaccard shingle indexing (α-renames local variables while preserving method calls, constants, and Ruby symbols; supports `--boundary` to respect intentional domain boundaries)
+- `dependency-cycle`: Circular dependencies of length $\ge 2$ via Tarjan's Strongly Connected Components ($O(V+E)$) across explicit imports **and Rails Zeitwerk constant references** (Rails layer-aware: excludes parent/child namespaces, downgrades same-layer model-only SCCs to `info`, keeps cross-layer SCCs at `error`)
 - `unstable-dependency`: Stable Dependencies Principle (SDP) violations ($I = \frac{\text{fan-out}}{\text{fan-in} + \text{fan-out}}$)
 - `scattered-functionality`: Single-consumer micro-fragment files
 - `git-cochange-coupling` & `git-short-term-churn`: Git commit co-change hotspots (250-commit window, automatically excluding healthy `impl + spec` pairs)
