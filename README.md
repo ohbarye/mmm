@@ -1,57 +1,142 @@
 # `mmm` — Micro · Meso · Macro
 
-An **Agent-First** code quality & **Modular Mirage** analyzer CLI written in Rust.
+[![CI](https://github.com/ohbarye/mmm/actions/workflows/ci.yml/badge.svg)](https://github.com/ohbarye/mmm/actions/workflows/ci.yml)
+[![License: MIT](https://img.shields.io/badge/license-MIT-blue.svg)](LICENSE)
+[![Rust 2024](https://img.shields.io/badge/rust-2024%20edition-orange.svg)](Cargo.toml)
 
-`mmm` measures software debt across three complementary layers — **Micro** (cognitive & cyclomatic load), **Meso** (AI procedural bloat & stubs), and **Macro** (cross-file *Modular Mirage*: normalized AST clones, Rails Zeitwerk & import dependency smells, Git temporal coupling) — and pairs them with a test-backed **Retention Gate** (`mmm verify`) so coding agents can refactor autonomously without breaking tests or gaming local metrics by scattering code across files.
+**Grounded code quality & Modular Mirage analyzer CLI for humans and autonomous coding agents.**
 
-- **Ruby (first-class)**: Powered by official **Ruby Prism** (`ruby-prism`) + [`cccc-rb`](https://github.com/moznion/cccc) (`cccc-core`) for 100% `cccc`-identical Cognitive & Cyclomatic Complexity, Ruby 4.0 syntax fidelity, and **Rails Zeitwerk constant-reference dependency graphs**.
-- **Multi-language**: Also supports **TypeScript / TSX**, **JavaScript**, **Python**, and **Rust** via Tree-sitter.
+No arbitrary health scores. No opaque letter grades. No syntax-linter duplication.
+`mmm` focuses on **12 high-signal rules** across three layers — **Micro**, **Meso**, and **Macro** — grounded by default in established software engineering metrics, graph algorithms, and exact statistics (with original detectors adopted only when empirically validated on real codebases), paired with a test-backed **Retention Gate** (`mmm verify`).
+
+- **Ruby / Rails (first-class)**: 2-pass official **Ruby Prism** (`ruby-prism`) + [`cccc-rb`](https://github.com/moznion/cccc) (`cccc-core`) engine for 100% `cccc`-identical Cognitive & Cyclomatic complexity, Ruby 4.0 syntax fidelity, and **Rails Zeitwerk constant-reference dependency graphs**.
+- **TypeScript / TSX / JavaScript / Python / Rust (basic)**: Tree-sitter UAST support for basic complexity, branching, AST stubs, clones, and relative-import dependency graphs.
 
 ---
 
 ## Why `mmm`?
 
-Traditional complexity tools (like `cccc`) excel at single-function metrics, and traditional linters (like RuboCop / Biome) excel at local style and bug patterns. However, when AI coding agents generate or refactor code, a different failure mode emerges — **Modular Mirage**:
+Style linters (RuboCop, Biome, Ruff) own local syntax and idiom rules — `mmm` intentionally leaves those to them. Single-function complexity tools (`cccc`) excel at per-function complexity.
 
-- Tests pass, and each individual file looks small and clean,
-- Yet related logic is copy-pasted across files, stable core modules depend on volatile leaf modules (SDP violations), implicit circular dependencies creep in, and pairs of files constantly co-change in Git.
+Yet when humans or AI coding agents evolve a large codebase, a distinct structural failure mode emerges — **Modular Mirage**:
 
-`mmm` detects all three layers in one fast parallel pass (< 1s on a 1,300-file Rails monolith) and speaks an **Agent-First CLI protocol** designed to eliminate shell Pipe Tax (`| tail`, `| sed`).
+- Tests pass, linters are green, and every individual function looks small and clean,
+- Yet identical logic is copy-pasted across files (even in tiny 9-line, `cognitive = 2` methods invisible to `cccc`),
+- Deep Rails block chains (`find_each` -> `tagged` -> `with_lock` -> `after_commit`) split branches across anonymous `<block>` units so per-block complexity stays low while the enclosing method grows into an 80-line, 10-branch monolith,
+- Stable core modules silently leak upward dependencies (`app/models -> app/forms`), creating circular dependencies across architectural layers, and
+- Frequently modified files accumulate structural complexity without surfacing as top refactoring priorities.
 
----
-
-## Diagnostic Layers
-
-### 1. Micro Layer — Human Cognitive Load & Reading Friction
-- **Cognitive Complexity & McCabe Cyclomatic Complexity** (delegated to `cccc-rb` / `cccc-core` for Ruby, with Sonar logical-operator run folding)
-- **Atoms of Confusion**: `nested-ternary`, `assignment-in-condition` (RuboCop-compatible: allows parenthesized Ruby `if (x = expr)`), `complex-boolean-condition`, `omitted-braces`, `ruby-precedence-logic` (`and`/`or` mixed with `=` or `&&`/`||`)
-- **Reading Non-Linearity**: `deep-nesting`, `cryptic-identifier`
-
-### 2. Meso Layer — AI Machine Signatures
-- `long-method`, `too-many-branches`, `ai-slop-stub` (`todo!()`, `NotImplementedError` outside abstract `base.rb`, `throw new Error("not implemented")`, deferral comments)
-
-### 3. Macro Layer — Modular Mirage & Temporal Coupling
-- `cross-file-duplicate-ast`: Union-Find clustered normalized AST clone detection across files via exact Prefix-Filtered Jaccard shingle indexing (α-renames local variables while preserving method calls, constants, and Ruby symbols; supports `--boundary` to respect intentional domain boundaries)
-- `dependency-cycle`: Circular dependencies of length $\ge 2$ via Tarjan's Strongly Connected Components ($O(V+E)$) across explicit imports **and Rails Zeitwerk constant references** (Rails layer-aware: excludes parent/child namespaces, downgrades same-layer model-only SCCs to `info`, keeps cross-layer SCCs at `error`)
-- `unstable-dependency`: Stable Dependencies Principle (SDP) violations ($I = \frac{\text{fan-out}}{\text{fan-in} + \text{fan-out}}$)
-- `scattered-functionality`: Single-consumer micro-fragment files
-- `git-cochange-coupling` & `git-short-term-churn`: Git commit co-change hotspots (250-commit window, automatically excluding healthy `impl + spec` pairs)
+| Capability | Style Linters (RuboCop / Biome) | Function Complexity (`cccc`) | `mmm` |
+| :--- | :---: | :---: | :---: |
+| Local style & syntax lint rules | **Yes** | — | Deliberately delegated to linters |
+| Cognitive & McCabe Cyclomatic Complexity | Partial | **Yes** | **Yes** (100% `cccc-rb` parity for Ruby) |
+| Complex multi-clause boolean conditions | Partial | — | **Yes** (`complex-boolean-condition`) |
+| Block-spanning method bloat & branching | Partial | Split per `<block>` | **Yes** (declarative data tables excluded) |
+| AST-only unimplemented stubs (`todo!()`, `NotImplementedError`) | — | — | **Yes** (`ai-slop-stub`, zero comment noise) |
+| Cross-file $\alpha$-renamed AST clone clusters | — | — | **Yes** (exact Prefix-Filtered Jaccard) |
+| File & condensed package dependency SCCs | — | — | **Yes** (imports + Rails Zeitwerk) |
+| Package coupling & SDP violations ($C_a, C_e, I$) | — | — | **Yes** (with cut-candidate `sample_edges`) |
+| Git co-change (Jaccard + Lift) & churn hotspots | — | — | **Yes** (`--no-merges`, `-M` rename-tracked) |
+| Test + non-regression **Retention Gate** | — | — | **Yes** (`mmm verify`) |
 
 ---
 
-## Agent-First CLI Features
+## Mathematical & Software Engineering Foundations
 
-- **JSON by default** (ANSI-free); switch to `--compact`, `--human`, `--format simple`, `--format jsonl`, or `--format sarif`
-- **No Pipe Tax**: `--limit 20`, `--offset N`, `--lang`, `--file`, `--symbol`, `--layer`, and `-C <lines>` inline source context
-- **Grounded Metrics Only (Zero Synthetic Scores/Grades)**: Reports exact finding counts (`by_layer`, `by_severity`, `by_rule`), order-statistic distributions (`sum`/`mean`/`median`/`p90`/`p95`/`max`) of McCabe Cyclomatic Complexity $V(G)$, Campbell/Sonar Cognitive Complexity, nesting depth, and effective lines, plus exact dependency-graph & clone-cluster counts (`internal_edges`, `dependency_cycles`, `cross_layer_cycles`, `sdp_violations`, `clone_clusters`, `cloned_functions`, `cochange_pairs`)
-- **PR / Diff Scope**: `mmm check --diff HEAD~1` restricts findings to changed hunks and populates exact `summary.diff` counts while preserving full-repo cross-file context
-- **HATEOAS `next_actions`**: Every JSON response includes contextual next commands with typed parameters
-- **Retention Gate (`mmm verify --verify-cmd`)**: Executes your test suite, compares exact metric and finding count deltas against `.mmm/baseline.json`, and **rejects test failures, regressions, and local-for-macro Modular Mirage trade-offs**
-- **Read-Only `check`**: `mmm check` never writes into the target repository
-- **Parallel + Cached**: Rayon multi-threading (`-j`) + content-hash parse cache (`--cache`)
-- **Project Config & Custom AST Rules**: Auto-discovers `mmm.toml` / `.mmm.toml` with `[thresholds]`, `[rules]` severity overrides (`off|info|warning|error|critical`), `isolated_boundaries`, and `ast-grep`-style `[[custom_rules]]` (`node_kind`, `inside`, `has`, `pattern`)
-- **Inline Suppression**: `# mmm-ignore` / `# mmm-ignore: rule-id` / `// mmm-ignore-next-line: rule-id`
-- **Single-Source Self-Description**: `mmm schema` and `mmm skill` stay guaranteed in sync with the binary
+By default, every metric and detector in `mmm` maps directly to an established mathematical or software-engineering formulation — original rules are adopted only when empirically proven high-signal on real repositories:
+
+| Layer | Rule / Metric | Mathematical Definition / Algorithm | Basis |
+| :--- | :--- | :--- | :--- |
+| **Syntax** | `parse-error` | Parser error nodes fail loudly (exit 2, unsuppressible) | Never score broken code as clean |
+| **Micro** | `cyclomatic-complexity` | $V(G) = E - N + 2P$ (delegated to `cccc-rb` for Ruby) | McCabe, *IEEE TSE* 1976 |
+| **Micro** | `cognitive-complexity` | Nesting-weighted flow breaks with logical-operator run folding (`cccc-rb`) | Campbell / SonarSource, 2018 |
+| **Micro** | `complex-boolean-condition` | Unparenthesized mixed `&&`/`\|\|` precedence or $\ge 3$ boolean operators | Gopstein et al., *ESEC/FSE* 2017 |
+| **Micro** | Distribution Rollups | Exact nearest-rank order statistics: $\text{sum}, \text{mean}, p_{50}, p_{90}, p_{95}, \max$ (including nesting depth & effective lines) | Descriptive statistics |
+| **Meso** | `long-method` | Effective non-comment lines $\ge 50$, excluding purely declarative data tables & heredocs | arXiv:2605.02741; empirical Rails tuning |
+| **Meso** | `too-many-branches` | Total control-flow branches $\ge 8$ across method and nested blocks | arXiv:2605.02741; catches block-split Rails debt |
+| **Meso** | `ai-slop-stub` | AST-only unimplemented stubs (`todo!()`, `unimplemented!()`, `raise NotImplementedError` outside abstract bases) | AntiSlop taxonomy (safety net for `verify`) |
+| **Macro** | `cross-file-duplicate-ast` | Exact $\alpha$-renamed hash buckets + Prefix-Filtered 4-shingle Jaccard $\ge 0.85$ + Union-Find clustering | Bayardo et al., *WWW* 2007 |
+| **Macro** | `dependency-cycle` | Iterative Tarjan Strongly Connected Components ($\|C\| \ge 2$) in $O(\|V\| + \|E\|)$ | Tarjan, *SIAM J. Comput.* 1972 |
+| **Macro** | `unstable-dependency` & Package Graph | $C_a$, $C_e$, and Instability $I = \frac{C_e}{C_a + C_e}$ on both file and condensed package graphs | Robert C. Martin, *ASD* 2002 |
+| **Macro** | `git-cochange-coupling` | Symmetric Jaccard $\frac{c_{AB}}{c_A + c_B - c_{AB}} \ge 0.5$ and Lift $\frac{c_{AB} \cdot N}{c_A \cdot c_B} \ge 2.0$ over non-merge, rename-tracked history | Agrawal et al., *SIGMOD* 1993; Evolution Radar |
+| **Macro** | `git-short-term-churn` | Exact intersection: $(\text{commits} \ge \max(5, p_{90})) \cap (\text{elevated Cognitive or Cyclomatic})$ | Nagappan & Ball, *ICSE* 2005; Tornhill |
+| **Gate** | Retention Gate (`verify`) | Exact `MetricDelta` vector comparison + `--verify-cmd` test execution | Non-regression invariant |
+
+### Design Invariants
+
+- **Zero synthetic scores or letter grades**: `mmm` never combines incompatible units into an opaque "overall debt" or `A`–`F` grade.
+- **No cross-unit ranking distortion**: findings sort strictly within `(in_diff, severity, layer, rule_id)` using each rule's own measured unit (`cognitive_complexity`, `effective_lines`, `cluster_size`, `target_instability - source_instability`, `jaccard`, `recent_commits`).
+- **Empirical discipline**: rules that fail real-world signal-to-noise validation (e.g. word-list identifier heuristics, comment substring matching, Zeitwerk-hostile micro-file flags, or style-linter duplicates) are deliberately excluded.
+- **Read-only `check`**: `mmm check` never creates `.mmm/` or writes files inside the target repository.
+
+---
+
+## Built for Real-World Ruby & Rails
+
+`mmm` is validated on multi-thousand-file production Rails monoliths (~1s end-to-end):
+
+- **2-Pass Prism + `cccc-rb` Engine**: exact Ruby 4.0 syntax parsing via `ruby-prism` with 100% `cccc` complexity parity (flat chained `rescue` siblings, block/lambda scoping, compound `@ivar` assignment nodes).
+- **Rails Zeitwerk Dependency Graph**: resolves `Module.nesting` constant references, `require`/`require_relative`, `include`/`extend`/`prepend`, and class inheritance statically without booting Rails.
+- **Condensed Architectural Package View**: collapses thousands of file edges into architectural packages (`app/models`, `app/forms`, `app/jobs`, `packs/*`, or `--boundary` globs), reporting Martin $(C_a, C_e, I)$ and package-level Tarjan SCCs sorted by ascending edge count — immediately surfacing single-edge layer leaks with concrete `sample_edges` (`app/models/foo.rb -> app/forms/bar.rb`).
+- **Rails Signal-to-Noise Safeguards**:
+  - Idiomatic abstract bases (`base.rb`, concerns, and cross-file inherited bases) are allowed to `raise NotImplementedError`.
+  - Purely declarative hash/array lookup tables and SQL heredocs with zero control flow are excluded from `long-method`.
+  - Parent/child namespaces (`order.rb <-> order/validator.rb`), STI subclasses, and `include`d concerns are excluded from SDP/cycle noise; same-layer ActiveRecord model cycles are downgraded to `info` while upward cross-layer cycles (`model -> job/mailer/controller/form`) stay `error`.
+  - Specs, migrations, seeds, and Ridgepole `db/schemata/*.schema.rb` are excluded by default (`--include-tests` to include).
+  - `--boundary` / `isolated_boundaries` suppresses intentional cross-boundary duplication in modular monoliths.
+
+---
+
+## See It in Action
+
+Running `mmm check examples/sample_ruby_app --no-git --human --limit 3`:
+
+```text
+mmm v0.1.0 | target: examples/sample_ruby_app | status: issues_found
+  files: 6 (cache_hits: 0) | functions: 9 | parse_errors: 0 | findings: 8 (suppressed: 1)
+  severity   => critical: 0 | error: 4 | warning: 4 | info: 0
+  layers     => micro: 2 | meso: 4 | macro: 2
+  cognitive  => sum=31 mean=3.44 p50=1 p90=11 p95=11 max=11
+  cyclomatic => sum=37 mean=4.11 p50=2 p90=11 p95=11 max=11
+  nesting    => p50=1 p90=4 p95=4 max=4 | lines => p50=5 p90=36 p95=36 max=36
+  macro      => edges=7 cycles=1 (cross_layer=0) pkg_cycles=0 sdp=0 clone_clusters=1 (2 fns) cochange=0 hotspots=0
+
+Architectural Package Coupling (top by edge activity):
+  - .                        files=1    Ca=0    Ce=1    I=1.00 (in=0 out=1)
+  - lib                      files=5    Ca=1    Ce=0    I=0.00 (in=1 out=0)
+
+Showing 3 of 8 findings (offset 0); pass --offset 3 to retrieve the next page.
+- [Error/macro] cross-file-duplicate-ast lib/billing_fallback.rb:8..30 (estimate_regional_tax)
+    Modular Mirage (clone cluster of 2): 'estimate_regional_tax' (lib/billing_fallback.rb:8) and 'compute_tax_breakdown' (lib/invoice_service.rb:54) share 100% normalized AST structure across 2 files.
+    Fix: Extract the duplicated logic shared across 2 files (starting with 'lib/billing_fallback.rb' and 'lib/invoice_service.rb') into a single canonical shared module/concern.
+- [Error/macro] dependency-cycle lib/billing_fallback.rb:3..3
+    Modular Mirage (2-module cycle): 'lib/billing_fallback.rb' and 'lib/receipt_formatter.rb' form a circular dependency.
+    Fix: Break the cycle between 'lib/billing_fallback.rb' and 'lib/receipt_formatter.rb' by extracting shared types or merging artificially split files.
+- [Error/micro] complex-boolean-condition lib/invoice_service.rb:16..16 (self.calculate_total)
+    Complex boolean condition in 'self.calculate_total' (&&:2, ||:1, negations:2).
+    Fix: Extract each logical clause into a positively-named boolean variable, constant, or predicate method.
+```
+
+---
+
+## Autonomous Agent Workflow & Retention Gate
+
+`mmm` is built as a closed-loop harness for coding agents:
+
+```mermaid
+flowchart LR
+    A["1. mmm check"] --> B["2. mmm snapshot"]
+    B --> C["3. Refactor Code"]
+    C --> D["4. mmm verify --verify-cmd"]
+    D -->|Tests pass & MetricDelta clean| E["ACCEPT"]
+    D -->|Test fail, syntax error, or Modular Mirage regression| C
+```
+
+- **JSON by default** (zero ANSI escapes), with `--compact`, `--human`, `--format simple`, `--format jsonl`, and `--format sarif`.
+- **Zero Pipe Tax**: built-in `--limit`, `--offset`, `--lang`, `--file`, `--symbol`, `--layer`, and `-C <lines>` inline source context — no `| head`, `| tail`, or `| sed`.
+- **HATEOAS `next_actions`**: every JSON response includes contextual next commands with typed parameters.
+- **Exact-Delta Retention Gate (`mmm verify`)**: runs your test suite and rejects any refactor that breaks tests, introduces parse errors, or trades local Micro/Meso improvements for new Macro clones, cycles, or SDP violations (`modular_mirage_regression_detected: true`).
+- **Self-Describing Single Source of Truth**: `mmm schema` and `mmm skill` emit the live CLI schema and Agent `SKILL.md` directly from the binary.
 
 ---
 
@@ -69,7 +154,7 @@ mise use github:ohbarye/mmm
 
 ### From source via Cargo
 
-Requires a Rust toolchain, C99 compiler, and `libclang` (for `ruby-prism`).
+Requires a Rust toolchain (2024 edition), a C99 compiler, and `libclang` (for `ruby-prism`).
 
 ```bash
 # Install latest main from GitHub
@@ -77,7 +162,7 @@ cargo install --locked --git https://github.com/ohbarye/mmm
 
 # Or build locally
 cargo build --release --locked
-# binary at ./target/release/mmm
+# Binary at ./target/release/mmm
 ```
 
 ---
@@ -85,29 +170,45 @@ cargo build --release --locked
 ## Quick Start
 
 ```bash
-# Check a Ruby/Rails repo (JSON default for agents; add --human for terminal reading)
+# One-shot architectural & complexity audit of a Ruby/Rails repo
 mmm check /path/to/rails-app --lang ruby --top-cognitive 10 --human
 
-# Respect intentional modular-monolith boundaries when checking cross-file clones
+# Respect intentional modular-monolith boundaries for clones & package coupling
 mmm check /path/to/rails-app --lang ruby \
   --boundary "app/**/billing/**" \
   --boundary "app/**/shipping/**" \
   --layer macro --human
 
-# PR / diff-only scope with inline source context
-mmm check . --diff HEAD~1 -C 2
+# PR / diff-only scope with inline source context and CI severity gate
+mmm check . --diff HEAD~1 --fail-on error -C 2
 
-# Autonomous AI refactoring loop with Retention Gate
+# Autonomous refactoring loop with test-backed Retention Gate
 mmm snapshot .
 # ... edit code ...
 mmm verify . --verify-cmd "bundle exec rspec"
 
-# Generate up-to-date CLI schema and Agent SKILL.md
+# Generate live CLI schema and Agent SKILL.md
 mmm schema
 mmm skill
 ```
 
-### Example `mmm.toml`
+### Exit Codes
+
+| Code | Meaning |
+| :---: | :--- |
+| `0` | Analysis completed cleanly (or `mmm verify` returned `ACCEPT`) |
+| `1` | CLI argument or runtime I/O error |
+| `2` | Gate failure: syntax error, `--fail-on` / `--max-cognitive` / `--max-cyclomatic` threshold exceeded, or `mmm verify` returned `REJECT` |
+
+### Inline Suppression & `mmm.toml`
+
+Suppress genuine local exceptions inline (parse errors cannot be suppressed):
+
+```ruby
+# mmm-ignore: complex-boolean-condition -- domain rule reads clearer inline
+```
+
+Auto-discovered `mmm.toml` / `.mmm.toml` supports thresholds, per-rule severity overrides (`off|info|warning|error|critical`), `isolated_boundaries`, and parse caching:
 
 ```toml
 languages = ["ruby"]
@@ -118,22 +219,11 @@ cache = true
 [thresholds]
 max_cognitive = 15
 max_cyclomatic = 12
-max_nesting = 4
 long_method_lines = 50
 too_many_branches = 8
 
 [rules]
-cryptic-identifier = "off"
-
-[[custom_rules]]
-id = "ruby-inline-rescue-modifier"
-languages = ["ruby"]
-layer = "micro"
-severity = "warning"
-node_kind = "rescue_modifier"
-inside = "method"
-message = "Inline `rescue` modifier swallows StandardError silently."
-fix_hint = "Use an explicit `begin ... rescue SpecificError => e ... end` block."
+complex-boolean-condition = "error"
 ```
 
 ---
