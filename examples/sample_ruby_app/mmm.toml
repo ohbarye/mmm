@@ -1,4 +1,4 @@
-# Project-level mmm configuration (auto-discovered like cccc.toml / sgconfig.yml)
+# Project-level mmm configuration (auto-discovered from ancestor directories)
 languages = ["ruby"]
 exclude = ["spec/**", "tmp/**"]
 cache = false
@@ -6,21 +6,9 @@ cache = false
 [thresholds]
 max_cognitive = 15
 max_cyclomatic = 10
-max_nesting = 4
 long_method_lines = 45
 too_many_branches = 8
 
-# ast-grep-style per-rule severity tuning ("off" | "info" | "warning" | "error" | "critical")
+# Per-rule severity overrides ("off" | "info" | "warning" | "error" | "critical")
 [rules]
-cryptic-identifier = "warning"
-
-# ast-grep-style declarative relational AST rule (node_kind + inside + pattern)
-[[custom_rules]]
-id = "ruby-inline-rescue-modifier"
-languages = ["ruby"]
-layer = "micro"
-severity = "warning"
-node_kind = "rescue_modifier"
-inside = "method"
-message = "Inline `rescue` modifier swallows StandardError silently and hides failure paths."
-fix_hint = "Use an explicit `begin ... rescue SpecificError => e ... end` block."
+complex-boolean-condition = "error"

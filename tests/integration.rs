@@ -56,12 +56,11 @@ fn detects_all_three_layers_and_returns_agent_first_json() {
         .map(|f| f["rule_id"].as_str().unwrap())
         .collect();
 
-    assert!(rule_ids.contains(&"nested-ternary"), "expected nested-ternary in {rule_ids:?}");
     assert!(rule_ids.contains(&"complex-boolean-condition"), "expected complex-boolean-condition in {rule_ids:?}");
-    assert!(rule_ids.contains(&"deep-nesting"), "expected deep-nesting in {rule_ids:?}");
     assert!(rule_ids.contains(&"ai-slop-stub"), "expected ai-slop-stub in {rule_ids:?}");
     assert!(rule_ids.contains(&"cross-file-duplicate-ast"), "expected cross-file-duplicate-ast in {rule_ids:?}");
     assert!(rule_ids.contains(&"dependency-cycle"), "expected dependency-cycle in {rule_ids:?}");
+    assert!(fv["summary"]["function_metrics"]["nesting_depth"]["max"].as_u64().unwrap() >= 4);
 }
 
 #[test]
@@ -228,7 +227,7 @@ fn schema_and_skill_generation_stay_in_sync() {
     let sv: serde_json::Value = serde_json::from_slice(&schema_out.stdout).unwrap();
     assert_eq!(sv["tool"], "mmm");
     let rules = sv["rules"].as_array().unwrap();
-    assert!(rules.len() >= 15);
+    assert_eq!(rules.len(), 12);
 
     let skill_out = run_mmm(&["skill"]);
     assert!(skill_out.status.success());
@@ -302,10 +301,10 @@ export function helper(n: number): number {
 }
 
 #[test]
-fn ruby_support_mmm_toml_custom_rules_suppression_and_cache() {
+fn ruby_support_mmm_toml_suppression_and_cache() {
     let sample = Path::new(env!("CARGO_MANIFEST_DIR")).join("examples/sample_ruby_app");
 
-    // 1. Auto-discovers examples/sample_ruby_app/mmm.toml, parses Ruby across all 3 layers + custom rule + inline suppression
+    // 1. Auto-discovers examples/sample_ruby_app/mmm.toml, parses Ruby across all 3 layers + inline suppression
     let out = run_mmm(&[
         "check",
         sample.to_str().unwrap(),
@@ -320,7 +319,7 @@ fn ruby_support_mmm_toml_custom_rules_suppression_and_cache() {
     let v: serde_json::Value = serde_json::from_slice(&out.stdout).expect("valid JSON");
     assert!(v["config_path"].as_str().unwrap().ends_with("mmm.toml"));
     assert!(v["summary"]["files_analyzed"].as_u64().unwrap() >= 5);
-    // Inline `# mmm-ignore: nested-ternary` must have suppressed at least 1 finding
+    // Inline `# mmm-ignore: complex-boolean-condition` must have suppressed at least 1 finding
     assert!(v["summary"]["suppressed_findings"].as_u64().unwrap() >= 1);
 
     let findings = v["findings"].as_array().unwrap();
@@ -329,20 +328,19 @@ fn ruby_support_mmm_toml_custom_rules_suppression_and_cache() {
         .map(|f| f["rule_id"].as_str().unwrap())
         .collect();
 
-    assert!(rule_ids.contains(&"ruby-precedence-logic"), "expected ruby-precedence-logic in {rule_ids:?}");
-    assert!(rule_ids.contains(&"ruby-inline-rescue-modifier"), "expected custom rule ruby-inline-rescue-modifier in {rule_ids:?}");
+    assert!(rule_ids.contains(&"complex-boolean-condition"), "expected complex-boolean-condition in {rule_ids:?}");
     assert!(rule_ids.contains(&"ai-slop-stub"), "expected Ruby raise NotImplementedError stub in {rule_ids:?}");
     assert!(rule_ids.contains(&"cross-file-duplicate-ast"), "expected Ruby cross-file clone in {rule_ids:?}");
     assert!(rule_ids.contains(&"dependency-cycle"), "expected Ruby require_relative cycle in {rule_ids:?}");
-    // nested-ternary was suppressed via `# mmm-ignore: nested-ternary`
-    assert!(!rule_ids.contains(&"nested-ternary"), "nested-ternary should be suppressed by inline comment");
 
-    // Verify `[rules] cryptic-identifier = "warning"` severity override from mmm.toml
-    let cryptic = findings
+    // Verify `[rules] complex-boolean-condition = "error"` severity override from mmm.toml
+    // and that only the unsuppressed complex-boolean-condition remains.
+    let bool_findings: Vec<&serde_json::Value> = findings
         .iter()
-        .find(|f| f["rule_id"] == "cryptic-identifier")
-        .expect("cryptic-identifier finding should exist");
-    assert_eq!(cryptic["severity"], "warning");
+        .filter(|f| f["rule_id"] == "complex-boolean-condition")
+        .collect();
+    assert_eq!(bool_findings.len(), 1, "one complex-boolean-condition should be suppressed: {bool_findings:?}");
+    assert_eq!(bool_findings[0]["severity"], "error");
 
     // Verify cccc-style top_functions ranking (with both cognitive and cyclomatic)
     let top_fns = v["top_functions"].as_array().unwrap();
@@ -418,11 +416,12 @@ fn ruby_rails_real_world_tunings_prevent_false_positives() {
     fs::create_dir_all(root.join("spec/models")).unwrap();
 
     // 1. Ruby 3.1+ multiline anonymous block forwarding `&` must NOT produce parse-error
-    // 2. Parenthesized `if (x = expr)` must NOT trigger assignment-in-condition
+    // 2. Comments containing "for now" or "todo: implement" must NOT trigger AST-only ai-slop-stub
     // 3. Abstract `base.rb` `raise NotImplementedError` must NOT trigger ai-slop-stub
     fs::write(
         root.join("app/models/base.rb"),
         r#"class BaseRule
+  # Keep this simple for now (todo: implement caching later)
   def run(req, &)
     execute!(
       req,
@@ -446,9 +445,7 @@ end
     fs::write(
         root.join("spec/models/base_spec.rb"),
         r#"def helper
-  if x = 1
-    raise "not implemented"
-  end
+  raise "not implemented"
 end
 "#,
     )
@@ -461,7 +458,7 @@ end
     assert_eq!(v["summary"]["files_analyzed"], 1);
     assert_eq!(v["summary"]["total_findings"], 0, "expected 0 false positives, got: {}", v["findings"]);
 
-    // With --include-tests, the unparenthesized `if x = 1` + `raise "not implemented"` in spec IS detected
+    // With --include-tests, `raise "not implemented"` in spec IS detected
     let with_tests = run_mmm(&[
         "check",
         root.to_str().unwrap(),
@@ -479,7 +476,6 @@ end
         .iter()
         .map(|f| f["rule_id"].as_str().unwrap())
         .collect();
-    assert!(ids.contains(&"assignment-in-condition"));
     assert!(ids.contains(&"ai-slop-stub"));
 }
 
@@ -916,7 +912,7 @@ fn findings_sort_within_rule_without_cross_unit_comparison() {
     let root = dir.path();
 
     // Create a 110-line error-level `long-method` (effective_lines = 110) alongside an error-level
-    // `assignment-in-condition` (Micro) and two `long-method` functions of different lengths (110 vs 95)
+    // `cognitive-complexity` (Micro, cognitive >= 28) and a 95-line `long-method` (Meso)
     // so we verify:
     // 1. Micro error appears before Meso error (never outranked by a larger line count across rules).
     // 2. Within `long-method` errors, the longer method (110 lines) appears before the shorter (95 lines).
@@ -932,11 +928,28 @@ fn findings_sort_within_rule_without_cross_unit_comparison() {
     }
     long_body_95.push_str("  total\nend\n");
 
-    let assign_fn = "def tricky(a)\n  if x = a\n    x\n  end\nend\n";
+    let complex_fn = r#"def deeply_complex(a, b, c, d, e, f)
+  acc = 0
+  if a
+    if b
+      if c
+        if d
+          if e
+            acc += 1 if f
+            acc += 2 if a
+            acc += 3 if b
+          end
+        end
+      end
+    end
+  end
+  acc
+end
+"#;
 
     fs::write(
         root.join("sample.rb"),
-        format!("{long_body_95}\n{long_body_110}\n{assign_fn}"),
+        format!("{long_body_95}\n{long_body_110}\n{complex_fn}"),
     )
     .unwrap();
 
@@ -951,9 +964,9 @@ fn findings_sort_within_rule_without_cross_unit_comparison() {
         .collect();
 
     assert_eq!(errors.len(), 3, "expected 3 error findings, got: {errors:?}");
-    // Micro error (`assignment-in-condition`) must precede Meso errors (`long-method`)
+    // Micro error (`cognitive-complexity`) must precede Meso errors (`long-method`)
     assert_eq!(errors[0]["layer"], "micro");
-    assert_eq!(errors[0]["rule_id"], "assignment-in-condition");
+    assert_eq!(errors[0]["rule_id"], "cognitive-complexity");
     // Within Meso `long-method`, 110-line method must precede 95-line method
     assert_eq!(errors[1]["rule_id"], "long-method");
     assert_eq!(errors[1]["location"]["symbol"], "huge_method");

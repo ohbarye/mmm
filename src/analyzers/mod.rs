@@ -1,4 +1,3 @@
-pub mod custom;
 pub mod macro_layer;
 pub mod meso;
 pub mod micro;
@@ -143,10 +142,7 @@ pub fn run_analysis(target: &Path, opts: &AnalysisOptions) -> Result<AnalysisRes
 
     discovered.sort_by(|a, b| a.rel_path.cmp(&b.rel_path));
 
-    let config_hash = hash_str(
-        &serde_json::to_string(&(&opts.config.thresholds, &opts.config.custom_rules))
-            .unwrap_or_default(),
-    );
+    let config_hash = hash_str(&serde_json::to_string(&opts.config.thresholds).unwrap_or_default());
 
     let prev_cache = opts
         .cache_path
@@ -209,10 +205,6 @@ pub fn run_analysis(target: &Path, opts: &AnalysisOptions) -> Result<AnalysisRes
             micro::analyze_file_micro(&uf, &opts.config.thresholds);
         per_file_findings.extend(micro_findings);
         per_file_findings.extend(meso::analyze_file_meso(&uf, &opts.config.thresholds));
-        per_file_findings.extend(custom::analyze_file_custom_rules(
-            &uf,
-            &opts.config.custom_rules,
-        ));
 
         let clone_candidates: Vec<CachedFunctionCloneInfo> = uf
             .functions
@@ -584,7 +576,6 @@ fn primary_metric_sort_key(f: &Finding) -> f64 {
         "cyclomatic_complexity",
         "branch_count",
         "effective_lines",
-        "max_nesting_depth",
         "cluster_size",
         "recent_commits",
         "count",

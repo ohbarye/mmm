@@ -12,14 +12,18 @@ module Billing
       # Ruby Atom of Confusion: low-precedence `and` mixed with `=`
       eligible = vip && !blocked and val2 = 15
 
-      # Complex mixed boolean condition
+      # Complex mixed boolean condition (flagged & elevated via mmm.toml [rules])
       if (vip && !blocked) || (tier == :enterprise && !coupon.nil?)
         val2 += 5
       end
 
-      # Nested ternary (intentionally suppressed via ast-grep-style inline comment on next line)
-      # mmm-ignore: nested-ternary -- intentional pricing table demo
-      multiplier = tier == :gold ? (vip ? 0.8 : 0.85) : 1.0
+      # Intentionally suppressed complex boolean condition demo
+      # mmm-ignore: complex-boolean-condition -- intentional pricing guard demo
+      multiplier = if (tier == :gold && vip) || (tier == :enterprise && !blocked)
+        0.8
+      else
+        1.0
+      end
 
       items.each do |item|
         if item[:qty] > 0

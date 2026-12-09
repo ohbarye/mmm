@@ -85,7 +85,7 @@ pub fn analyze_file_meso(file: &UFile, thresholds: &ThresholdConfig) -> Vec<Find
             });
         }
 
-        // 3. AI Slop Stubs (todo!(), unimplemented!(), NotImplementedError, throw/raise not implemented)
+        // 3. AI Slop Stubs (AST-only: todo!(), unimplemented!(), NotImplementedError, throw/raise not implemented)
         detect_ast_stubs(
             file,
             &func.name,
@@ -96,49 +96,6 @@ pub fn analyze_file_meso(file: &UFile, thresholds: &ThresholdConfig) -> Vec<Find
             &mut seq,
             &mut findings,
         );
-    }
-
-    // 4. AI Deferral Comments (AntiSlop style, MECE with standard linters)
-    for comment in &file.comments {
-        let lower = comment.text.to_ascii_lowercase();
-        let matched_pattern = [
-            "todo: implement",
-            "todo implement",
-            "for now",
-            "placeholder implementation",
-            "stub implementation",
-            "fixme: temporary",
-            "not yet implemented",
-        ]
-        .iter()
-        .find(|p| lower.contains(**p));
-
-        if let Some(pat) = matched_pattern {
-            seq += 1;
-            let mut metrics = BTreeMap::new();
-            metrics.insert("pattern".into(), json!(pat));
-            findings.push(Finding {
-                id: format!("meso-{}-{}", file.rel_path, seq),
-                rule_id: "ai-slop-stub".into(),
-                layer: Layer::Meso,
-                severity: Severity::Warning,
-                message: format!(
-                    "AI deferral comment detected ('{}') at line {}.",
-                    pat, comment.line
-                ),
-                fix_hint: "Replace the deferred placeholder with a complete implementation or remove dead scaffolding.".into(),
-                location: Location {
-                    file: file.rel_path.clone(),
-                    start_line: comment.line,
-                    end_line: comment.line,
-                    symbol: None,
-                },
-                related_locations: Vec::new(),
-                metrics,
-                context: Vec::new(),
-                in_diff: false,
-            });
-        }
     }
 
     findings

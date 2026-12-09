@@ -523,13 +523,13 @@ pub fn generate_schema_json() -> serde_json::Value {
         "tool": TOOL_NAME,
         "version": TOOL_VERSION,
         "design_principles": [
-            "Grounded SE & mathematical metrics only (McCabe Cyclomatic V(G), Campbell/Sonar Cognitive Complexity, Tarjan SCC file & condensed package cycle detection, Robert C. Martin Ca/Ce/I SDP metrics, exact Prefix-Filtered Jaccard AST similarity, non-merge rename-tracked Git Jaccard+Lift co-change & Churn x Complexity hotspots, exact counts and order-statistic distributions; no arbitrary synthetic scores or grades)",
+            "Default to grounded SE & mathematical metrics (McCabe Cyclomatic V(G), Campbell/Sonar Cognitive Complexity, Tarjan SCC file & condensed package cycle detection, Robert C. Martin Ca/Ce/I SDP metrics, exact Prefix-Filtered Jaccard AST similarity, non-merge rename-tracked Git Jaccard+Lift co-change & Churn x Complexity hotspots, exact counts and order-statistic distributions) plus empirically proven domain rules — never arbitrary synthetic scores or grades",
+            "Ruby/Rails first-class (official Ruby Prism + cccc-rb + Rails Zeitwerk constant-reference graph), with basic Tree-sitter support for TypeScript/TSX, JavaScript, Python, and Rust",
             "JSON-by-default (ANSI-free structured output; --compact, --human, --format simple|jsonl|sarif)",
             "Context-window protection (--limit 20, --offset pagination, -C source context)",
             "HATEOAS next_actions with typed params on every response",
             "Fail-loudly tail summary with full log path",
-            "cccc-inspired parallel Rayon parsing, content-hash --cache, mmm.toml auto-discovery, dual Cognitive+Cyclomatic complexity",
-            "ast-grep-inspired inline suppressions (mmm-ignore), per-rule severity overrides, and declarative [[custom_rules]] with inside/has/pattern relational matchers",
+            "Parallel Rayon parsing, content-hash --cache, mmm.toml auto-discovery, inline suppressions (mmm-ignore), and per-rule severity overrides",
             "Retention gate (mmm verify --verify-cmd) enforcing test passage and exact metric/count non-regression against baseline",
             "Single-source schema and Agent SKILL.md generation"
         ],
@@ -543,7 +543,7 @@ pub fn generate_schema_json() -> serde_json::Value {
         "commands": [
             {
                 "name": "check",
-                "summary": "Analyze a repository or file across Micro (cognitive/cyclomatic), Meso (AI procedural debt), Macro (Modular Mirage + Git coupling), and custom AST rules.",
+                "summary": "Analyze a repository or file across Micro (cognitive/cyclomatic/boolean complexity), Meso (block-spanning bloat/branches/AST stubs), and Macro (Modular Mirage clones, dependency/package cycles, SDP, Git coupling/hotspots).",
                 "args": [
                     { "name": "path", "type": "path", "default": ".", "description": "Target directory or source file" },
                     { "name": "--lang", "type": "list<string>", "description": "Restrict analysis to languages (comma-separated, e.g. ruby,ts)" },
@@ -627,7 +627,8 @@ description: Use the `mmm` CLI to detect and autonomously refactor Modular Mirag
 > Never pipe `mmm` through `tail`, `head`, or `sed`. Use `--limit`, `--offset`, `--lang`, `--file`, `--symbol`, `--layer`, `-C`, and `--compact` directly.
 
 ## Supported Languages
-`ruby` (`rb`), `typescript` (`ts`), `tsx`, `javascript` (`js`/`es`), `python` (`py`), `rust` (`rs`).
+- **First-class**: `ruby` (`rb`) — official Ruby Prism + `cccc-rb` + Rails Zeitwerk dependency graph.
+- **Basic / Tree-sitter**: `typescript` (`ts`), `tsx`, `javascript` (`js`/`es`), `python` (`py`), `rust` (`rs`).
 
 ## Standard Autonomous Improvement Loop
 
@@ -653,7 +654,7 @@ description: Use the `mmm` CLI to detect and autonomously refactor Modular Mirag
    ```
 4. **Suppress genuine false positives explicitly (never globally hide debt)**:
    ```ruby
-   # mmm-ignore: nested-ternary -- lookup table would be less clear here
+   # mmm-ignore: complex-boolean-condition -- domain rule reads clearer inline
    ```
 5. **Run the retention gate**:
    ```bash

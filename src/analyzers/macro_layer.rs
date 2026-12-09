@@ -15,8 +15,6 @@ pub struct InheritanceIndex {
     pub subclasses_of_file: HashMap<String, HashSet<String>>,
     /// Files that are mixed in (`include`/`extend`/`prepend`) by at least one other file.
     pub mixin_consumers_of_file: HashMap<String, HashSet<String>>,
-    /// Number of files inheriting from each raw superclass leaf name (e.g. `BaseHandler` -> 5).
-    pub raw_superclass_counts: HashMap<String, usize>,
     /// Files explicitly mixed in (`include`/`extend`/`prepend`) by a given source file.
     pub mixins_used_by_file: HashMap<String, HashSet<String>>,
 }
@@ -43,29 +41,6 @@ impl InheritanceIndex {
             .get(src_path)
             .is_some_and(|ms| ms.contains(mixin_path))
     }
-
-    pub fn is_polymorphic_subclass(&self, file: &CachedFileAnalysis) -> bool {
-        if file.superclasses.is_empty() {
-            return false;
-        }
-        // If any superclass resolves to a file with >= 2 subclasses in the repo, this is polymorphic OOP.
-        for (parent, subs) in &self.subclasses_of_file {
-            if subs.contains(&file.rel_path) && subs.len() >= 2 && parent != &file.rel_path {
-                return true;
-            }
-        }
-        // Or if multiple files share the same raw superclass name (e.g. `< BaseHandler`, `< BaseAdapter`).
-        for raw_sup in &file.superclasses {
-            let leaf = raw_sup.trim().rsplit("::").next().unwrap_or(raw_sup).trim();
-            if self.raw_superclass_counts.get(leaf).copied().unwrap_or(0) >= 2 {
-                return true;
-            }
-            if is_polymorphic_base_name(leaf) {
-                return true;
-            }
-        }
-        false
-    }
 }
 
 pub fn build_inheritance_index(files: &[CachedFileAnalysis]) -> InheritanceIndex {
@@ -74,17 +49,9 @@ pub fn build_inheritance_index(files: &[CachedFileAnalysis]) -> InheritanceIndex
 
     let mut subclasses_of_file: HashMap<String, HashSet<String>> = HashMap::new();
     let mut mixin_consumers_of_file: HashMap<String, HashSet<String>> = HashMap::new();
-    let mut raw_superclass_counts: HashMap<String, usize> = HashMap::new();
     let mut mixins_used_by_file: HashMap<String, HashSet<String>> = HashMap::new();
 
     for f in files {
-        let mut seen_raw_supers: HashSet<&str> = HashSet::new();
-        for raw_sup in &f.superclasses {
-            let leaf = raw_sup.trim().rsplit("::").next().unwrap_or(raw_sup).trim();
-            if !leaf.is_empty() && seen_raw_supers.insert(leaf) {
-                *raw_superclass_counts.entry(leaf.to_string()).or_insert(0) += 1;
-            }
-        }
         for spec in &f.superclass_imports {
             if let Some(target) = resolve_import(f.lang, &f.rel_path, spec, &all_paths, &stem_index)
                 && target != f.rel_path {
@@ -112,7 +79,6 @@ pub fn build_inheritance_index(files: &[CachedFileAnalysis]) -> InheritanceIndex
     InheritanceIndex {
         subclasses_of_file,
         mixin_consumers_of_file,
-        raw_superclass_counts,
         mixins_used_by_file,
     }
 }
@@ -732,55 +698,6 @@ fn classify_rails_layer(rel_path: &str) -> Option<&'static str> {
     }
 }
 
-fn is_orm_or_framework_subclass(superclasses: &[String]) -> bool {
-    superclasses.iter().any(|s| {
-        let trimmed = s.trim().trim_start_matches("::");
-        let leaf = trimmed.rsplit("::").next().unwrap_or(trimmed);
-        matches!(
-            trimmed,
-            "ActiveRecord::Base"
-                | "ActiveHash::Base"
-                | "ActiveYaml::Base"
-                | "ActiveJSON::Base"
-                | "ActiveModel::EachValidator"
-                | "ActiveModel::Validator"
-                | "ViewComponent::Base"
-                | "ActionController::Base"
-                | "ActionController::API"
-                | "ActionMailer::Base"
-                | "ActiveJob::Base"
-                | "MaintenanceTasks::Task"
-        ) || leaf.starts_with("ActiveYaml")
-            || leaf.starts_with("ActiveHash")
-            || matches!(
-                leaf,
-                "ApplicationRecord"
-                    | "ApplicationJob"
-                    | "ApplicationMailer"
-                    | "ApplicationController"
-                    | "ApplicationForm"
-                    | "ApplicationSerializer"
-                    | "ApplicationComponent"
-                    | "ApplicationNotifier"
-                    | "ApplicationPolicy"
-                    | "StandardError"
-                    | "RuntimeError"
-            )
-    })
-}
-
-fn is_polymorphic_base_name(leaf: &str) -> bool {
-    leaf == "Base"
-        || leaf.starts_with("Base")
-        || leaf.ends_with("Base")
-        || leaf.ends_with("Tool")
-        || leaf.ends_with("Rule")
-        || leaf.ends_with("Response")
-        || leaf.ends_with("Strategy")
-        || leaf.ends_with("Handler")
-        || leaf.ends_with("Extractor")
-}
-
 /// Tarjan's Strongly Connected Components algorithm (Tarjan, SIAM J. Comput. 1972) in O(V + E).
 /// Excludes Ruby parent/child namespace edges (`foo.rb <-> foo/bar.rb`).
 fn find_strongly_connected_components(
@@ -885,9 +802,6 @@ fn detect_dependency_smells(
     seq: &mut usize,
     findings: &mut Vec<Finding>,
 ) {
-    let file_map: HashMap<&str, &CachedFileAnalysis> =
-        files.iter().map(|f| (f.rel_path.as_str(), f)).collect();
-
     let mut instability: HashMap<&str, (usize, usize, f64)> = HashMap::new();
     for f in files {
         let ca = graph.incoming.get(&f.rel_path).map(|s| s.len()).unwrap_or(0);
@@ -1148,89 +1062,6 @@ fn detect_dependency_smells(
                 });
             }
         }
-    }
-
-    // 2c. Scattered Functionality / Micro-Fragmentation
-    for f in files {
-        let (ca, ce, _) = instability[f.rel_path.as_str()];
-        let is_micro_file = f.line_count <= 35 && f.functions_count == 1;
-        if !is_micro_file {
-            continue;
-        }
-        // An ActiveRecord/ORM/ActiveYaml model or Rails framework entity owns its own schema/role,
-        // never a scattered single-use helper fragment.
-        if is_orm_or_framework_subclass(&f.superclasses) {
-            continue;
-        }
-        // Polymorphic strategy/tool/response subclasses registered in a factory or catalog are clean OOP.
-        if inheritance.is_polymorphic_subclass(f) {
-            continue;
-        }
-        let fname = Path::new(&f.rel_path)
-            .file_name()
-            .and_then(|s| s.to_str())
-            .unwrap_or("");
-        if matches!(
-            fname,
-            "index.ts"
-                | "index.js"
-                | "main.ts"
-                | "main.py"
-                | "main.rs"
-                | "main.rb"
-                | "lib.rs"
-                | "mod.rs"
-                | "__init__.py"
-                | "application.rb"
-                | "Rakefile"
-                | "Gemfile"
-        ) {
-            continue;
-        }
-
-        if ca == 1 && ce >= 1
-            && let Some(sole_caller) = graph.incoming.get(&f.rel_path).and_then(|s| s.iter().next()) {
-                let same_dir = Path::new(&f.rel_path).parent() == Path::new(sole_caller).parent();
-                if same_dir {
-                    *seq += 1;
-                    let mut metrics = BTreeMap::new();
-                    metrics.insert("lines".into(), json!(f.line_count));
-                    metrics.insert("functions".into(), json!(f.functions_count));
-                    metrics.insert("fan_in".into(), json!(ca));
-                    metrics.insert("fan_out".into(), json!(ce));
-                    metrics.insert("sole_caller".into(), json!(sole_caller));
-                    let caller_lines = file_map.get(sole_caller.as_str()).map(|u| u.line_count).unwrap_or(0);
-                    findings.push(Finding {
-                        id: format!("macro-scatter-{}", *seq),
-                        rule_id: "scattered-functionality".into(),
-                        layer: Layer::Macro,
-                        severity: Severity::Warning,
-                        message: format!(
-                            "Modular Mirage (Scattered Fragment): tiny module '{}' ({} lines, 1 function) has only 1 caller '{}' in the same directory while importing {} internal modules.",
-                            f.rel_path, f.line_count, sole_caller, ce
-                        ),
-                        fix_hint: format!(
-                            "Consolidate '{}' into its sole consumer '{}' ({} lines) to eliminate artificial file-hopping.",
-                            f.rel_path, sole_caller, caller_lines
-                        ),
-                        location: Location {
-                            file: f.rel_path.clone(),
-                            start_line: 1,
-                            end_line: f.line_count,
-                            symbol: f.first_function_name.clone(),
-                        },
-                        related_locations: vec![Location {
-                            file: sole_caller.clone(),
-                            start_line: 1,
-                            end_line: 1,
-                            symbol: None,
-                        }],
-                        metrics,
-                        context: Vec::new(),
-                        in_diff: false,
-                    });
-                }
-            }
     }
 }
 

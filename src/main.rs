@@ -189,7 +189,7 @@ struct CheckCliArgs {
 
 #[derive(Subcommand, Debug)]
 enum Commands {
-    /// Analyze target directory or file across Micro, Meso, Macro (Modular Mirage), and custom AST rules
+    /// Analyze target directory or file across Micro, Meso, and Macro (Modular Mirage) layers
     Check(Box<CheckCliArgs>),
 
     /// Capture a baseline snapshot (.mmm/baseline.json) prior to autonomous refactoring
