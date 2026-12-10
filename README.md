@@ -9,8 +9,8 @@
 No arbitrary health scores. No opaque letter grades. No syntax-linter duplication.
 `mmm` focuses on **12 high-signal rules** across three layers — **Micro**, **Meso**, and **Macro** — grounded by default in established software engineering metrics, graph algorithms, and exact statistics (with original detectors adopted only when empirically validated on real codebases), paired with a test-backed **Retention Gate** (`mmm verify`).
 
-- **Ruby / Rails (first-class)**: 2-pass official **Ruby Prism** (`ruby-prism`) + [`cccc-rb`](https://github.com/moznion/cccc) (`cccc-core`) engine for 100% `cccc`-identical Cognitive & Cyclomatic complexity, Ruby 4.0 syntax fidelity, and **Rails Zeitwerk constant-reference dependency graphs**.
-- **TypeScript / TSX / JavaScript / Python / Rust (basic)**: Tree-sitter UAST support for basic complexity, branching, AST stubs, clones, and relative-import dependency graphs.
+- **Ruby / Rails (deepest support today)**: 2-pass official **Ruby Prism** (`ruby-prism`) + [`cccc-rb`](https://github.com/moznion/cccc) (`cccc-core`) engine for 100% `cccc`-identical Cognitive & Cyclomatic complexity, Ruby 4.0 syntax fidelity, and **Rails Zeitwerk constant-reference dependency graphs**.
+- **TypeScript / TSX / JavaScript / Python / Rust (basic support today, expandable)**: Tree-sitter UAST support for complexity, branching, AST stubs, clones, and relative-import dependency graphs — designed so deeper language-specific engines (e.g. `cccc-*` parity and module alias resolution) can be added over time.
 
 ---
 

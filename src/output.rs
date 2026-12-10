@@ -524,7 +524,7 @@ pub fn generate_schema_json() -> serde_json::Value {
         "version": TOOL_VERSION,
         "design_principles": [
             "Default to grounded SE & mathematical metrics (McCabe Cyclomatic V(G), Campbell/Sonar Cognitive Complexity, Tarjan SCC file & condensed package cycle detection, Robert C. Martin Ca/Ce/I SDP metrics, exact Prefix-Filtered Jaccard AST similarity, non-merge rename-tracked Git Jaccard+Lift co-change & Churn x Complexity hotspots, exact counts and order-statistic distributions) plus empirically proven domain rules — never arbitrary synthetic scores or grades",
-            "Ruby/Rails first-class (official Ruby Prism + cccc-rb + Rails Zeitwerk constant-reference graph), with basic Tree-sitter support for TypeScript/TSX, JavaScript, Python, and Rust",
+            "Currently deepest on Ruby/Rails (official Ruby Prism + cccc-rb + Rails Zeitwerk constant-reference graph), with basic Tree-sitter support for TypeScript/TSX, JavaScript, Python, and Rust and room for deeper multi-language engines in the future",
             "JSON-by-default (ANSI-free structured output; --compact, --human, --format simple|jsonl|sarif)",
             "Context-window protection (--limit 20, --offset pagination, -C source context)",
             "HATEOAS next_actions with typed params on every response",
@@ -627,8 +627,8 @@ description: Use the `mmm` CLI to detect and autonomously refactor Modular Mirag
 > Never pipe `mmm` through `tail`, `head`, or `sed`. Use `--limit`, `--offset`, `--lang`, `--file`, `--symbol`, `--layer`, `-C`, and `--compact` directly.
 
 ## Supported Languages
-- **First-class**: `ruby` (`rb`) — official Ruby Prism + `cccc-rb` + Rails Zeitwerk dependency graph.
-- **Basic / Tree-sitter**: `typescript` (`ts`), `tsx`, `javascript` (`js`/`es`), `python` (`py`), `rust` (`rs`).
+- **Deepest support today**: `ruby` (`rb`) — official Ruby Prism + `cccc-rb` + Rails Zeitwerk dependency graph.
+- **Basic support today (Tree-sitter, expandable)**: `typescript` (`ts`), `tsx`, `javascript` (`js`/`es`), `python` (`py`), `rust` (`rs`).
 
 ## Standard Autonomous Improvement Loop
 

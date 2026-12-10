@@ -6,8 +6,8 @@ Instructions for AI coding agents working on **`mmm`** (`mmm-cli` — Micro · M
 
 `mmm` is a single-binary Rust CLI designed for autonomous coding-agent improvement loops (`check` -> `snapshot` -> edit -> `verify`).
 
-- **Ruby / Rails (first-class)**: 2-pass official **Ruby Prism** (`ruby-prism`) + [`cccc-rb`](https://github.com/moznion/cccc) (`cccc-core`) integration for 100% `cccc`-identical Cognitive/Cyclomatic complexity, Ruby 4.0 syntax fidelity, and Rails Zeitwerk constant-reference dependency graphs.
-- **TypeScript / TSX / JavaScript / Python / Rust (basic)**: Tree-sitter grammars normalized into a shared UAST.
+- **Ruby / Rails (deepest support today)**: 2-pass official **Ruby Prism** (`ruby-prism`) + [`cccc-rb`](https://github.com/moznion/cccc) (`cccc-core`) integration for 100% `cccc`-identical Cognitive/Cyclomatic complexity, Ruby 4.0 syntax fidelity, and Rails Zeitwerk constant-reference dependency graphs.
+- **TypeScript / TSX / JavaScript / Python / Rust (basic today, expandable)**: Tree-sitter grammars normalized into a shared UAST, with room for deeper language-specific engines in the future.
 - **3 Diagnostic Layers (12 core rules)**:
   - **Micro**: Cognitive & McCabe Cyclomatic complexity, `complex-boolean-condition` (plus exact nesting-depth distribution statistics).
   - **Meso**: Block-spanning `long-method` (excluding declarative data tables/heredocs), `too-many-branches`, and AST-only `ai-slop-stub`.
