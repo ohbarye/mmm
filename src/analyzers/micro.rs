@@ -10,6 +10,101 @@ enum BoolOpGroup {
     Or,
 }
 
+fn resolve_ruby_cccc_scores(file: &UFile, func: &UFunction) -> Option<(usize, usize)> {
+    let short_name = func.name.rsplit('.').next().unwrap_or(&func.name).to_string();
+    file.cccc_metrics
+        .get(&(func.span.start_line, func.name.clone()))
+        .or_else(|| file.cccc_metrics.get(&(func.span.start_line, short_name)))
+        .or_else(|| file.cccc_line_metrics.get(&func.span.start_line))
+        .copied()
+}
+
+fn build_cognitive_finding(
+    file: &UFile,
+    func: &UFunction,
+    cognitive: usize,
+    cyclomatic: usize,
+    threshold: usize,
+    seq: usize,
+) -> Finding {
+    let mut metrics = BTreeMap::new();
+    metrics.insert("cognitive_complexity".into(), json!(cognitive));
+    metrics.insert("cyclomatic_complexity".into(), json!(cyclomatic));
+    metrics.insert("threshold".into(), json!(threshold));
+    let severity = if cognitive >= threshold + 13 {
+        Severity::Error
+    } else {
+        Severity::Warning
+    };
+    Finding {
+        id: format!("micro-{}-{}", file.rel_path, seq),
+        rule_id: "cognitive-complexity".into(),
+        layer: Layer::Micro,
+        severity,
+        message: format!(
+            "Function '{}' has cognitive complexity {} (threshold {}, cyclomatic {}).",
+            func.name, cognitive, threshold, cyclomatic
+        ),
+        fix_hint: format!(
+            "Linearize control flow in '{}' by flattening nested branches and isolating independent predicates.",
+            func.name
+        ),
+        location: Location {
+            file: file.rel_path.clone(),
+            start_line: func.span.start_line,
+            end_line: func.span.end_line,
+            symbol: Some(func.name.clone()),
+        },
+        related_locations: Vec::new(),
+        metrics,
+        context: Vec::new(),
+        in_diff: false,
+    }
+}
+
+fn build_cyclomatic_finding(
+    file: &UFile,
+    func: &UFunction,
+    cyclomatic: usize,
+    cognitive: usize,
+    threshold: usize,
+    seq: usize,
+) -> Finding {
+    let mut metrics = BTreeMap::new();
+    metrics.insert("cyclomatic_complexity".into(), json!(cyclomatic));
+    metrics.insert("cognitive_complexity".into(), json!(cognitive));
+    metrics.insert("threshold".into(), json!(threshold));
+    let severity = if cyclomatic >= threshold + 8 {
+        Severity::Error
+    } else {
+        Severity::Warning
+    };
+    Finding {
+        id: format!("micro-{}-{}", file.rel_path, seq),
+        rule_id: "cyclomatic-complexity".into(),
+        layer: Layer::Micro,
+        severity,
+        message: format!(
+            "Function '{}' has McCabe cyclomatic complexity {} (threshold {}).",
+            func.name, cyclomatic, threshold
+        ),
+        fix_hint: format!(
+            "Reduce independent branch paths in '{}' via lookup tables, guard clauses, or cohesive sub-methods.",
+            func.name
+        ),
+        location: Location {
+            file: file.rel_path.clone(),
+            start_line: func.span.start_line,
+            end_line: func.span.end_line,
+            symbol: Some(func.name.clone()),
+        },
+        related_locations: Vec::new(),
+        metrics,
+        context: Vec::new(),
+        in_diff: false,
+    }
+}
+
 pub fn analyze_file_micro(
     file: &UFile,
     thresholds: &ThresholdConfig,
@@ -19,7 +114,6 @@ pub fn analyze_file_micro(
     let mut seq = 0usize;
 
     for func in &file.functions {
-        // 1. Cognitive Complexity (Campbell / SonarSource 2018) + McCabe Cyclomatic Complexity V(G)
         let mut cognitive_score = 0usize;
         let mut cyclomatic_score = 1usize; // McCabe base = 1
         let mut max_depth = 0usize;
@@ -35,13 +129,7 @@ pub fn analyze_file_micro(
         );
 
         // For Ruby, use exact Cognitive & Cyclomatic Complexity computed by `cccc-rb` (Prism + cccc-core)
-        let short_name = func.name.rsplit('.').next().unwrap_or(&func.name).to_string();
-        if let Some(&(cc_cog, cc_cyc)) = file
-            .cccc_metrics
-            .get(&(func.span.start_line, func.name.clone()))
-            .or_else(|| file.cccc_metrics.get(&(func.span.start_line, short_name)))
-            .or_else(|| file.cccc_line_metrics.get(&func.span.start_line))
-        {
+        if let Some((cc_cog, cc_cyc)) = resolve_ruby_cccc_scores(file, func) {
             cognitive_score = cc_cog;
             cyclomatic_score = cc_cyc;
         }
@@ -60,83 +148,95 @@ pub fn analyze_file_micro(
 
         if cognitive_score >= thresholds.max_cognitive {
             seq += 1;
-            let mut metrics = BTreeMap::new();
-            metrics.insert("cognitive_complexity".into(), json!(cognitive_score));
-            metrics.insert("cyclomatic_complexity".into(), json!(cyclomatic_score));
-            metrics.insert("threshold".into(), json!(thresholds.max_cognitive));
-            let sev = if cognitive_score >= thresholds.max_cognitive + 13 {
-                Severity::Error
-            } else {
-                Severity::Warning
-            };
-            findings.push(Finding {
-                id: format!("micro-{}-{}", file.rel_path, seq),
-                rule_id: "cognitive-complexity".into(),
-                layer: Layer::Micro,
-                severity: sev,
-                message: format!(
-                    "Function '{}' has cognitive complexity {} (threshold {}, cyclomatic {}).",
-                    func.name, cognitive_score, thresholds.max_cognitive, cyclomatic_score
-                ),
-                fix_hint: format!(
-                    "Linearize control flow in '{}' by flattening nested branches and isolating independent predicates.",
-                    func.name
-                ),
-                location: Location {
-                    file: file.rel_path.clone(),
-                    start_line: func.span.start_line,
-                    end_line: func.span.end_line,
-                    symbol: Some(func.name.clone()),
-                },
-                related_locations: Vec::new(),
-                metrics,
-                context: Vec::new(),
-                in_diff: false,
-            });
+            findings.push(build_cognitive_finding(
+                file,
+                func,
+                cognitive_score,
+                cyclomatic_score,
+                thresholds.max_cognitive,
+                seq,
+            ));
         }
 
         if cyclomatic_score >= thresholds.max_cyclomatic {
             seq += 1;
-            let mut metrics = BTreeMap::new();
-            metrics.insert("cyclomatic_complexity".into(), json!(cyclomatic_score));
-            metrics.insert("cognitive_complexity".into(), json!(cognitive_score));
-            metrics.insert("threshold".into(), json!(thresholds.max_cyclomatic));
-            let sev = if cyclomatic_score >= thresholds.max_cyclomatic + 8 {
-                Severity::Error
-            } else {
-                Severity::Warning
-            };
-            findings.push(Finding {
-                id: format!("micro-{}-{}", file.rel_path, seq),
-                rule_id: "cyclomatic-complexity".into(),
-                layer: Layer::Micro,
-                severity: sev,
-                message: format!(
-                    "Function '{}' has McCabe cyclomatic complexity {} (threshold {}).",
-                    func.name, cyclomatic_score, thresholds.max_cyclomatic
-                ),
-                fix_hint: format!(
-                    "Reduce independent branch paths in '{}' via lookup tables, guard clauses, or cohesive sub-methods.",
-                    func.name
-                ),
-                location: Location {
-                    file: file.rel_path.clone(),
-                    start_line: func.span.start_line,
-                    end_line: func.span.end_line,
-                    symbol: Some(func.name.clone()),
-                },
-                related_locations: Vec::new(),
-                metrics,
-                context: Vec::new(),
-                in_diff: false,
-            });
+            findings.push(build_cyclomatic_finding(
+                file,
+                func,
+                cyclomatic_score,
+                cognitive_score,
+                thresholds.max_cyclomatic,
+                seq,
+            ));
         }
 
-        // 2. Complex boolean condition (Atom of Confusion: Gopstein et al. FSE 2017)
         detect_complex_boolean_conditions(file, func, &func.node, &mut seq, &mut findings);
     }
 
     (findings, fn_metrics)
+}
+
+fn cyclomatic_increment(node: &UNode) -> usize {
+    match node.kind {
+        UKind::IfStmt | UKind::LoopStmt | UKind::CatchClause | UKind::TernaryExpr | UKind::BinaryBoolExpr => 1,
+        UKind::MatchArm if node.raw_kind != "switch_default" => 1,
+        _ => 0,
+    }
+}
+
+fn step_cognitive_and_nesting(
+    node: &UNode,
+    nesting: usize,
+    parent_is_else: bool,
+    parent_bool_op: Option<BoolOpGroup>,
+    cognitive: &mut usize,
+    max_depth: &mut usize,
+) -> (usize, Option<BoolOpGroup>) {
+    let is_else_if = node.kind == UKind::IfStmt
+        && (parent_is_else || matches!(node.raw_kind.as_str(), "elif_clause" | "elsif"));
+    if is_else_if {
+        *cognitive += 1;
+        return (nesting, None);
+    }
+
+    let is_postfix_modifier = matches!(
+        node.raw_kind.as_str(),
+        "if_modifier" | "unless_modifier" | "while_modifier" | "until_modifier"
+    );
+    if is_postfix_modifier {
+        *cognitive += 1 + nesting;
+        return (nesting, None);
+    }
+
+    let increments_nesting = matches!(
+        node.kind,
+        UKind::IfStmt | UKind::LoopStmt | UKind::MatchStmt | UKind::CatchClause | UKind::TernaryExpr
+    );
+    if increments_nesting {
+        *cognitive += 1 + nesting;
+        let d = nesting + 1;
+        *max_depth = (*max_depth).max(d);
+        return (d, None);
+    }
+
+    let mut current_bool_op = None;
+    match node.kind {
+        UKind::ElseClause if !node.children.iter().any(|c| c.kind == UKind::IfStmt) => {
+            *cognitive += 1;
+        }
+        UKind::BreakContinue => {
+            *cognitive += 1;
+        }
+        UKind::BinaryBoolExpr => {
+            let op_group = extract_bool_op_group(node);
+            current_bool_op = op_group;
+            if op_group != parent_bool_op {
+                *cognitive += 1;
+            }
+        }
+        _ => {}
+    }
+    (nesting, current_bool_op)
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -158,78 +258,23 @@ fn compute_complexity(
         return;
     }
 
-    // Sonar / cccc rule: `else if` / `elif` / Ruby `elsif` counts as +1 hybrid continuation (no nesting bump)
-    let is_else_if = node.kind == UKind::IfStmt
-        && (parent_is_else || matches!(node.raw_kind.as_str(), "elif_clause" | "elsif"));
-
-    // Cyclomatic decision points (McCabe): if/elsif/unless, loop, case arm (excluding default/else), rescue/catch, ternary, each bool op
-    match node.kind {
-        UKind::IfStmt | UKind::LoopStmt | UKind::CatchClause | UKind::TernaryExpr => {
-            *cyclomatic += 1;
-        }
-        UKind::MatchArm if node.raw_kind != "switch_default" => {
-            *cyclomatic += 1;
-        }
-        UKind::BinaryBoolExpr => {
-            *cyclomatic += 1;
-        }
-        _ => {}
-    }
-
-    let is_postfix_modifier = matches!(
-        node.raw_kind.as_str(),
-        "if_modifier" | "unless_modifier" | "while_modifier" | "until_modifier"
+    *cyclomatic += cyclomatic_increment(node);
+    let (next_nesting, current_bool_op) = step_cognitive_and_nesting(
+        node,
+        nesting,
+        parent_is_else,
+        parent_bool_op,
+        cognitive,
+        max_depth,
     );
 
-    let increments_nesting = !is_else_if
-        && !is_postfix_modifier
-        && matches!(
-            node.kind,
-            UKind::IfStmt | UKind::LoopStmt | UKind::MatchStmt | UKind::CatchClause | UKind::TernaryExpr
-        );
-
-    let mut current_bool_op = None;
-    let next_nesting = if is_else_if {
-        *cognitive += 1;
-        nesting
-    } else if is_postfix_modifier {
-        // Postfix modifiers (`x = y unless cond`, `return if guard`) add flat cognitive cost without deepening block nesting
-        *cognitive += 1 + nesting;
-        nesting
-    } else if increments_nesting {
-        *cognitive += 1 + nesting;
-        let d = nesting + 1;
-        if d > *max_depth {
-            *max_depth = d;
-        }
-        d
-    } else {
-        if node.kind == UKind::ElseClause {
-            let has_if_child = node.children.iter().any(|c| c.kind == UKind::IfStmt);
-            if !has_if_child {
-                *cognitive += 1;
-            }
-        } else if node.kind == UKind::BreakContinue {
-            *cognitive += 1;
-        } else if node.kind == UKind::BinaryBoolExpr {
-            // cccc / Sonar logical-operator run folding:
-            // `a && b && c` counts as +1 (same operator run), switching to `||` adds +1.
-            let op_group = extract_bool_op_group(node);
-            current_bool_op = op_group;
-            if op_group != parent_bool_op {
-                *cognitive += 1;
-            }
-        }
-        nesting
-    };
-
     let this_is_else = node.kind == UKind::ElseClause;
+    let pass_bool = if node.kind == UKind::BinaryBoolExpr {
+        current_bool_op
+    } else {
+        None
+    };
     for child in &node.children {
-        let pass_bool = if node.kind == UKind::BinaryBoolExpr {
-            current_bool_op
-        } else {
-            None
-        };
         compute_complexity(
             child,
             next_nesting,

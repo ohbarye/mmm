@@ -335,6 +335,42 @@ fn collect_error_lines(node: Node, lang: SourceLang, src: &[u8], out: &mut Vec<u
     }
 }
 
+fn extract_text_snippet(lang: SourceLang, kind: UKind, raw_kind: &str, node: Node, src: &[u8]) -> Option<String> {
+    let take64 = || {
+        node.utf8_text(src)
+            .ok()
+            .map(|s| s.chars().take(64).collect::<String>())
+    };
+    match kind {
+        UKind::Identifier | UKind::Literal | UKind::BinaryBoolExpr | UKind::AssignmentExpr => take64(),
+        UKind::FunctionDecl => extract_function_name(lang, node, src),
+        UKind::CallExpr => extract_call_target(lang, node, src),
+        UKind::VarDecl => extract_var_name(lang, node, src),
+        _ if matches!(raw_kind, "constant" | "scope_resolution") => take64(),
+        _ => None,
+    }
+}
+
+fn map_unnamed_operator_child(child: Node, field_name: Option<String>, src: &[u8]) -> Option<UNode> {
+    let tok = child.utf8_text(src).ok()?;
+    if !matches!(tok, "&&" | "||" | "and" | "or" | "!" | "not" | "==" | "!=" | "===" | "!==") {
+        return None;
+    }
+    Some(UNode {
+        kind: UKind::Other,
+        raw_kind: tok.to_string(),
+        span: Span {
+            start_byte: child.start_byte(),
+            end_byte: child.end_byte(),
+            start_line: child.start_position().row + 1,
+            end_line: child.end_position().row + 1,
+        },
+        text_snippet: Some(tok.to_string()),
+        field_name,
+        children: Vec::new(),
+    })
+}
+
 fn map_node(
     node: Node,
     lang: SourceLang,
@@ -354,67 +390,31 @@ fn map_node(
     let kind = classify_kind(lang, &raw_kind, node, src);
 
     if kind == UKind::Comment
-        && let Ok(text) = node.utf8_text(src) {
-            comments.push(UComment {
-                text: text.to_string(),
-                line: span.start_line,
-            });
-        }
+        && let Ok(text) = node.utf8_text(src)
+    {
+        comments.push(UComment {
+            text: text.to_string(),
+            line: span.start_line,
+        });
+    }
 
     if kind == UKind::ImportDecl {
         extract_import_specifiers(lang, node, src, span.start_line, imports);
-    } else if lang == SourceLang::Ruby && kind == UKind::CallExpr {
-        extract_ruby_call_imports(node, src, span.start_line, imports);
     }
 
-    let text_snippet = match kind {
-        UKind::Identifier | UKind::Literal | UKind::BinaryBoolExpr => node
-            .utf8_text(src)
-            .ok()
-            .map(|s| s.chars().take(64).collect::<String>()),
-        UKind::FunctionDecl => extract_function_name(lang, node, src),
-        UKind::CallExpr => extract_call_target(lang, node, src),
-        UKind::VarDecl => extract_var_name(lang, node, src),
-        UKind::AssignmentExpr => node
-            .utf8_text(src)
-            .ok()
-            .map(|s| s.chars().take(64).collect::<String>()),
-        _ if matches!(raw_kind.as_str(), "constant" | "scope_resolution") => node
-            .utf8_text(src)
-            .ok()
-            .map(|s| s.chars().take(64).collect::<String>()),
-        _ => None,
-    };
+    let text_snippet = extract_text_snippet(lang, kind, &raw_kind, node, src);
 
     let mut children = Vec::new();
-    let child_count = node.child_count();
-    for i in 0..child_count {
-        if let Some(child) = node.child(i) {
-            if !child.is_named() {
-                if let Ok(tok) = child.utf8_text(src)
-                    && matches!(
-                        tok,
-                        "&&" | "||" | "and" | "or" | "!" | "not" | "==" | "!=" | "===" | "!=="
-                    ) {
-                        children.push(UNode {
-                            kind: UKind::Other,
-                            raw_kind: tok.to_string(),
-                            span: Span {
-                                start_byte: child.start_byte(),
-                                end_byte: child.end_byte(),
-                                start_line: child.start_position().row + 1,
-                                end_line: child.end_position().row + 1,
-                            },
-                            text_snippet: Some(tok.to_string()),
-                            field_name: node.field_name_for_child(i as u32).map(str::to_string),
-                            children: Vec::new(),
-                        });
-                    }
-                continue;
+    for i in 0..node.child_count() {
+        let Some(child) = node.child(i) else { continue };
+        let child_field = node.field_name_for_child(i as u32).map(str::to_string);
+        if !child.is_named() {
+            if let Some(op_node) = map_unnamed_operator_child(child, child_field, src) {
+                children.push(op_node);
             }
-            let child_field = node.field_name_for_child(i as u32).map(str::to_string);
-            children.push(map_node(child, lang, src, child_field, imports, comments));
+            continue;
         }
+        children.push(map_node(child, lang, src, child_field, imports, comments));
     }
 
     UNode {
@@ -427,100 +427,129 @@ fn map_node(
     }
 }
 
+const RAW_KIND_MAP: &[(&[&str], UKind)] = &[
+    (&["program", "source_file"], UKind::Program),
+    (
+        &[
+            "function_declaration",
+            "function_definition",
+            "function_item",
+            "method_definition",
+            "method",
+            "singleton_method",
+            "arrow_function",
+            "function_expression",
+            "closure_expression",
+        ],
+        UKind::FunctionDecl,
+    ),
+    (&["class_declaration", "class_definition", "class", "struct_item", "impl_item"], UKind::ClassDecl),
+    (
+        &[
+            "if_statement",
+            "if_expression",
+            "elif_clause",
+            "if",
+            "elsif",
+            "unless",
+            "if_modifier",
+            "unless_modifier",
+        ],
+        UKind::IfStmt,
+    ),
+    (&["else_clause", "else"], UKind::ElseClause),
+    (&["switch_statement", "match_statement", "match_expression", "case", "case_match"], UKind::MatchStmt),
+    (&["switch_case", "switch_default", "case_clause", "match_arm", "when", "in_clause"], UKind::MatchArm),
+    (
+        &[
+            "for_statement",
+            "for_in_statement",
+            "for_expression",
+            "while_statement",
+            "while_expression",
+            "do_statement",
+            "loop_expression",
+            "while",
+            "while_modifier",
+            "until",
+            "until_modifier",
+            "for",
+        ],
+        UKind::LoopStmt,
+    ),
+    (&["try_statement", "begin"], UKind::TryStmt),
+    (&["catch_clause", "except_clause", "rescue", "rescue_modifier"], UKind::CatchClause),
+    (&["return_statement", "return_expression", "return"], UKind::ReturnStmt),
+    (
+        &[
+            "break_statement",
+            "continue_statement",
+            "break_expression",
+            "continue_expression",
+            "break",
+            "next",
+            "redo",
+        ],
+        UKind::BreakContinue,
+    ),
+    (&["ternary_expression", "conditional_expression", "conditional"], UKind::TernaryExpr),
+    (&["boolean_operator"], UKind::BinaryBoolExpr),
+    (
+        &[
+            "assignment_expression",
+            "augmented_assignment_expression",
+            "assignment",
+            "augmented_assignment",
+            "operator_assignment",
+        ],
+        UKind::AssignmentExpr,
+    ),
+    (&["variable_declarator", "let_declaration"], UKind::VarDecl),
+    (&["call_expression", "call", "macro_invocation"], UKind::CallExpr),
+    (&["statement_block", "block", "body_statement", "do_block"], UKind::Block),
+    (&["identifier", "property_identifier", "shorthand_property_identifier_pattern"], UKind::Identifier),
+    (
+        &[
+            "string",
+            "string_literal",
+            "number",
+            "integer",
+            "float",
+            "true",
+            "false",
+            "boolean_literal",
+            "simple_symbol",
+        ],
+        UKind::Literal,
+    ),
+    (&["import_statement", "import_from_statement", "use_declaration", "mod_item"], UKind::ImportDecl),
+    (&["comment", "line_comment", "block_comment"], UKind::Comment),
+];
+
 fn classify_kind(lang: SourceLang, raw: &str, node: Node, src: &[u8]) -> UKind {
-    match raw {
-        "program" | "module" | "source_file" => {
-            if lang == SourceLang::Ruby && raw == "module" {
-                UKind::ClassDecl
-            } else {
-                UKind::Program
-            }
-        }
-        "function_declaration"
-        | "function_definition"
-        | "function_item"
-        | "method_definition"
-        | "method"
-        | "singleton_method"
-        | "arrow_function"
-        | "function_expression"
-        | "closure_expression" => UKind::FunctionDecl,
-        "class_declaration" | "class_definition" | "class" | "struct_item" | "impl_item" => {
+    if raw == "module" {
+        return if lang == SourceLang::Ruby {
             UKind::ClassDecl
-        }
-        "if_statement"
-        | "if_expression"
-        | "elif_clause"
-        | "if"
-        | "elsif"
-        | "unless"
-        | "if_modifier"
-        | "unless_modifier" => UKind::IfStmt,
-        "else_clause" | "else" => UKind::ElseClause,
-        "switch_statement" | "match_statement" | "match_expression" | "case" | "case_match" => {
-            UKind::MatchStmt
-        }
-        "switch_case" | "switch_default" | "case_clause" | "match_arm" | "when" | "in_clause" => {
-            UKind::MatchArm
-        }
-        "for_statement"
-        | "for_in_statement"
-        | "for_expression"
-        | "while_statement"
-        | "while_expression"
-        | "do_statement"
-        | "loop_expression"
-        | "while"
-        | "while_modifier"
-        | "until"
-        | "until_modifier"
-        | "for" => UKind::LoopStmt,
-        "try_statement" | "begin" => UKind::TryStmt,
-        "catch_clause" | "except_clause" | "rescue" | "rescue_modifier" => UKind::CatchClause,
-        "return_statement" | "return_expression" | "return" => UKind::ReturnStmt,
-        "break_statement"
-        | "continue_statement"
-        | "break_expression"
-        | "continue_expression"
-        | "break"
-        | "next"
-        | "redo" => UKind::BreakContinue,
-        "ternary_expression" | "conditional_expression" | "conditional" => UKind::TernaryExpr,
-        "boolean_operator" => UKind::BinaryBoolExpr,
-        "binary_expression" | "binary" => {
-            if let Some(op) = node.child_by_field_name("operator")
-                && let Ok(t) = op.utf8_text(src)
-                    && matches!(t, "&&" | "||" | "and" | "or") {
-                        return UKind::BinaryBoolExpr;
-                    }
-            UKind::Other
-        }
-        "assignment_expression"
-        | "augmented_assignment_expression"
-        | "assignment"
-        | "augmented_assignment"
-        | "operator_assignment" => UKind::AssignmentExpr,
-        "variable_declarator" | "let_declaration" => UKind::VarDecl,
-        "call_expression" | "call" | "macro_invocation" => UKind::CallExpr,
-        "statement_block" | "block" | "body_statement" | "do_block" => UKind::Block,
-        "identifier" | "property_identifier" | "shorthand_property_identifier_pattern" => {
-            UKind::Identifier
-        }
-        "string"
-        | "string_literal"
-        | "number"
-        | "integer"
-        | "float"
-        | "true"
-        | "false"
-        | "boolean_literal"
-        | "simple_symbol" => UKind::Literal,
-        "import_statement" | "import_from_statement" | "use_declaration" | "mod_item" => {
-            UKind::ImportDecl
-        }
-        "comment" | "line_comment" | "block_comment" => UKind::Comment,
-        _ => UKind::Other,
+        } else {
+            UKind::Program
+        };
     }
+    if matches!(raw, "binary_expression" | "binary") {
+        let is_bool = node
+            .child_by_field_name("operator")
+            .and_then(|op| op.utf8_text(src).ok())
+            .is_some_and(|t| matches!(t, "&&" | "||" | "and" | "or"));
+        return if is_bool {
+            UKind::BinaryBoolExpr
+        } else {
+            UKind::Other
+        };
+    }
+    RAW_KIND_MAP
+        .iter()
+        .find(|(names, _)| names.contains(&raw))
+        .map(|(_, kind)| *kind)
+        .unwrap_or(UKind::Other)
 }
 
 fn extract_function_name(lang: SourceLang, node: Node, src: &[u8]) -> Option<String> {
@@ -574,137 +603,72 @@ fn extract_call_target(lang: SourceLang, node: Node, src: &[u8]) -> Option<Strin
         .map(|s| s.to_string())
 }
 
-fn extract_ruby_call_imports(node: Node, src: &[u8], line: usize, out: &mut Vec<UImport>) {
-    let Some(method_node) = node.child_by_field_name("method") else {
+fn extract_js_import(node: Node, src: &[u8], line: usize, out: &mut Vec<UImport>) {
+    let Some(raw) = node
+        .child_by_field_name("source")
+        .and_then(|n| n.utf8_text(src).ok())
+    else {
         return;
     };
-    let Ok(method_name) = method_node.utf8_text(src) else {
-        return;
-    };
+    let trimmed = raw.trim_matches(|c| c == '\'' || c == '"' || c == '`');
+    if !trimmed.is_empty() {
+        out.push(UImport {
+            raw_specifier: trimmed.to_string(),
+            line,
+        });
+    }
+}
 
-    if matches!(method_name, "require_relative" | "require") {
-        if let Some(args) = node.child_by_field_name("arguments") {
-            let mut cursor = args.walk();
-            for child in args.named_children(&mut cursor) {
-                if let Ok(raw) = child.utf8_text(src) {
-                    let trimmed = raw.trim_matches(|c| c == '\'' || c == '"').trim();
-                    if !trimmed.is_empty() {
-                        let spec = if method_name == "require_relative" && !trimmed.starts_with('.') {
-                            format!("./{trimmed}")
-                        } else {
-                            trimmed.to_string()
-                        };
-                        out.push(UImport {
-                            raw_specifier: spec,
-                            line,
-                        });
-                    }
-                }
-            }
+fn extract_python_import(node: Node, src: &[u8], line: usize, out: &mut Vec<UImport>) {
+    if let Some(module_node) = node.child_by_field_name("module_name") {
+        if let Ok(raw) = module_node.utf8_text(src) {
+            out.push(UImport {
+                raw_specifier: raw.trim().to_string(),
+                line,
+            });
         }
-    } else if matches!(method_name, "include" | "extend" | "prepend") {
-        // Rails/Zeitwerk convention: `include Billing::TaxHelper` -> `billing/tax_helper`
-        if let Some(args) = node.child_by_field_name("arguments") {
-            let mut cursor = args.walk();
-            for child in args.named_children(&mut cursor) {
-                if matches!(child.kind(), "constant" | "scope_resolution")
-                    && let Ok(raw) = child.utf8_text(src) {
-                        let snake = ruby_const_to_path(raw.trim());
-                        if !snake.is_empty() {
-                            out.push(UImport {
-                                raw_specifier: snake,
-                                line,
-                            });
-                        }
-                    }
-            }
+        return;
+    }
+    if node.kind() != "import_statement" {
+        return;
+    }
+    let mut cursor = node.walk();
+    for child in node.named_children(&mut cursor) {
+        let Ok(raw) = child.utf8_text(src) else { continue };
+        let first = raw.split_whitespace().next().unwrap_or("").trim();
+        if !first.is_empty() {
+            out.push(UImport {
+                raw_specifier: first.to_string(),
+                line,
+            });
         }
     }
 }
 
-fn ruby_const_to_path(const_name: &str) -> String {
-    const_name
-        .trim_start_matches("::")
-        .split("::")
-        .map(camel_to_snake)
-        .collect::<Vec<_>>()
-        .join("/")
-}
-
-fn camel_to_snake(s: &str) -> String {
-    let mut out = String::with_capacity(s.len() + 4);
-    let chars: Vec<char> = s.chars().collect();
-    for (i, &c) in chars.iter().enumerate() {
-        if c.is_ascii_uppercase() {
-            if i > 0 {
-                let prev = chars[i - 1];
-                let next_lower = chars.get(i + 1).is_some_and(|n| n.is_ascii_lowercase());
-                if prev.is_ascii_lowercase() || prev.is_ascii_digit() || (prev.is_ascii_uppercase() && next_lower) {
-                    out.push('_');
-                }
-            }
-            out.push(c.to_ascii_lowercase());
-        } else {
-            out.push(c);
-        }
+fn extract_rust_import(node: Node, src: &[u8], line: usize, out: &mut Vec<UImport>) {
+    let Ok(raw) = node.utf8_text(src) else { return };
+    let cleaned = raw
+        .trim_start_matches("pub ")
+        .trim_start_matches("use ")
+        .trim_start_matches("mod ")
+        .trim_end_matches(';')
+        .trim();
+    if !cleaned.is_empty() {
+        out.push(UImport {
+            raw_specifier: cleaned.to_string(),
+            line,
+        });
     }
-    out
 }
 
 fn extract_import_specifiers(lang: SourceLang, node: Node, src: &[u8], line: usize, out: &mut Vec<UImport>) {
     match lang {
         SourceLang::Ruby => {}
         SourceLang::TypeScript | SourceLang::Tsx | SourceLang::JavaScript => {
-            if let Some(source_node) = node.child_by_field_name("source")
-                && let Ok(raw) = source_node.utf8_text(src) {
-                    let trimmed = raw.trim_matches(|c| c == '\'' || c == '"' || c == '`');
-                    if !trimmed.is_empty() {
-                        out.push(UImport {
-                            raw_specifier: trimmed.to_string(),
-                            line,
-                        });
-                    }
-                }
+            extract_js_import(node, src, line, out);
         }
-        SourceLang::Python => {
-            if let Some(module_node) = node.child_by_field_name("module_name") {
-                if let Ok(raw) = module_node.utf8_text(src) {
-                    out.push(UImport {
-                        raw_specifier: raw.trim().to_string(),
-                        line,
-                    });
-                }
-            } else if node.kind() == "import_statement" {
-                let mut cursor = node.walk();
-                for child in node.named_children(&mut cursor) {
-                    if let Ok(raw) = child.utf8_text(src) {
-                        let first = raw.split_whitespace().next().unwrap_or("").trim();
-                        if !first.is_empty() {
-                            out.push(UImport {
-                                raw_specifier: first.to_string(),
-                                line,
-                            });
-                        }
-                    }
-                }
-            }
-        }
-        SourceLang::Rust => {
-            if let Ok(raw) = node.utf8_text(src) {
-                let cleaned = raw
-                    .trim_start_matches("pub ")
-                    .trim_start_matches("use ")
-                    .trim_start_matches("mod ")
-                    .trim_end_matches(';')
-                    .trim();
-                if !cleaned.is_empty() {
-                    out.push(UImport {
-                        raw_specifier: cleaned.to_string(),
-                        line,
-                    });
-                }
-            }
-        }
+        SourceLang::Python => extract_python_import(node, src, line, out),
+        SourceLang::Rust => extract_rust_import(node, src, line, out),
     }
 }
 
@@ -834,6 +798,55 @@ pub fn count_nodes(node: &UNode) -> usize {
     1 + node.children.iter().map(count_nodes).sum::<usize>()
 }
 
+fn format_tagged_token(tag: &str, snippet: Option<&String>) -> String {
+    match snippet {
+        Some(v) => format!("{tag}:{v}"),
+        None => tag.to_string(),
+    }
+}
+
+fn normalize_identifier_token(
+    node: &UNode,
+    alpha_map: &mut HashMap<String, usize>,
+    next_id: &mut usize,
+) -> String {
+    let is_method_field = matches!(
+        node.field_name.as_deref(),
+        Some("method") | Some("property") | Some("function") | Some("key")
+    );
+    if is_method_field {
+        return format_tagged_token("MEMBER", node.text_snippet.as_ref());
+    }
+    let Some(id_text) = &node.text_snippet else {
+        return "ID".to_string();
+    };
+    let slot = *alpha_map.entry(id_text.clone()).or_insert_with(|| {
+        let v = *next_id;
+        *next_id += 1;
+        v
+    });
+    format!("ID${slot}")
+}
+
+fn normalized_token_for_node(
+    node: &UNode,
+    alpha_map: &mut HashMap<String, usize>,
+    next_id: &mut usize,
+) -> String {
+    match node.kind {
+        UKind::CallExpr => format_tagged_token("CALL", node.text_snippet.as_ref()),
+        UKind::Identifier => normalize_identifier_token(node, alpha_map, next_id),
+        UKind::Literal if node.raw_kind == "simple_symbol" => {
+            format_tagged_token("SYM", node.text_snippet.as_ref())
+        }
+        UKind::Literal => "LIT".to_string(),
+        _ if matches!(node.raw_kind.as_str(), "constant" | "scope_resolution") => {
+            format_tagged_token("CONST", node.text_snippet.as_ref())
+        }
+        _ => format!("{:?}:{}", node.kind, node.raw_kind),
+    }
+}
+
 fn collect_normalized_tokens(
     node: &UNode,
     alpha_map: &mut HashMap<String, usize>,
@@ -843,63 +856,7 @@ fn collect_normalized_tokens(
     if node.kind == UKind::Comment {
         return;
     }
-    match node.kind {
-        UKind::CallExpr => {
-            // Preserve domain method/function call names so unrelated Rails actions (e.g. `FooForm.new` vs `BarForm.new`)
-            // do not falsely collide, while keeping local variable α-renaming intact.
-            if let Some(target) = &node.text_snippet {
-                out.push(format!("CALL:{target}"));
-            } else {
-                out.push("CALL".to_string());
-            }
-        }
-        UKind::Identifier => {
-            // Keep method/property names on calls/member access, α-rename local variables
-            let is_method_field = matches!(
-                node.field_name.as_deref(),
-                Some("method") | Some("property") | Some("function") | Some("key")
-            );
-            if is_method_field {
-                if let Some(id_text) = &node.text_snippet {
-                    out.push(format!("MEMBER:{id_text}"));
-                } else {
-                    out.push("MEMBER".to_string());
-                }
-            } else if let Some(id_text) = &node.text_snippet {
-                let slot = *alpha_map.entry(id_text.clone()).or_insert_with(|| {
-                    let v = *next_id;
-                    *next_id += 1;
-                    v
-                });
-                out.push(format!("ID${slot}"));
-            } else {
-                out.push("ID".to_string());
-            }
-        }
-        UKind::Literal => {
-            // Preserve Ruby symbols (often domain keys/statuses) while normalizing arbitrary literals
-            if node.raw_kind == "simple_symbol" {
-                if let Some(sym) = &node.text_snippet {
-                    out.push(format!("SYM:{sym}"));
-                } else {
-                    out.push("SYM".to_string());
-                }
-            } else {
-                out.push("LIT".to_string());
-            }
-        }
-        _ => {
-            if node.raw_kind == "constant" || node.raw_kind == "scope_resolution" {
-                if let Some(c) = &node.text_snippet {
-                    out.push(format!("CONST:{c}"));
-                } else {
-                    out.push("CONST".to_string());
-                }
-            } else {
-                out.push(format!("{:?}:{}", node.kind, node.raw_kind));
-            }
-        }
-    }
+    out.push(normalized_token_for_node(node, alpha_map, next_id));
     for child in &node.children {
         collect_normalized_tokens(child, alpha_map, next_id, out);
     }

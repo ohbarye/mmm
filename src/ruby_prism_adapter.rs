@@ -23,6 +23,51 @@ use std::path::Path;
 /// 2. `ruby_prism::parse` + `Visit` builds `mmm`'s normalized `UFile` for cross-file AST clones,
 ///    Rails Zeitwerk constant-reference dependency graphs, Atoms of Confusion, inline suppressions,
 ///    and custom structural rules.
+fn collect_prism_errors(
+    result: &ruby_prism::ParseResult<'_>,
+    line_starts: &[usize],
+    cccc_has_errors: bool,
+) -> (bool, Vec<usize>) {
+    let mut error_lines: Vec<usize> = result
+        .errors()
+        .map(|err| offset_to_line(line_starts, err.location().start() as usize))
+        .collect();
+    error_lines.sort_unstable();
+    error_lines.dedup();
+    let has_syntax_error = !error_lines.is_empty() || cccc_has_errors;
+    if has_syntax_error && error_lines.is_empty() {
+        error_lines.push(1);
+    }
+    (has_syntax_error, error_lines)
+}
+
+fn collect_prism_comments(
+    result: &ruby_prism::ParseResult<'_>,
+    source: &str,
+    line_starts: &[usize],
+) -> Vec<UComment> {
+    let mut comments = Vec::new();
+    for c in result.comments() {
+        let loc = c.location();
+        let start = loc.start() as usize;
+        let end = (loc.end() as usize).min(source.len());
+        if start <= end {
+            comments.push(UComment {
+                text: source[start..end].to_string(),
+                line: offset_to_line(line_starts, start),
+            });
+        }
+    }
+    comments
+}
+
+fn deduplicate_imports(raw: Vec<UImport>, defined_paths: &HashSet<String>) -> Vec<UImport> {
+    let mut seen: HashSet<String> = HashSet::new();
+    raw.into_iter()
+        .filter(|imp| !defined_paths.contains(&imp.raw_specifier) && seen.insert(imp.raw_specifier.clone()))
+        .collect()
+}
+
 pub fn parse_ruby_with_prism_and_cccc(
     rel_path: String,
     abs_path: String,
@@ -37,39 +82,16 @@ pub fn parse_ruby_with_prism_and_cccc(
     // Pass 2: Prism Visitor for mmm UAST, comments, suppressions, and Zeitwerk imports
     let result = parse(source.as_bytes());
     let line_starts = compute_line_starts(&source);
-
-    let mut error_lines = Vec::new();
-    for err in result.errors() {
-        error_lines.push(offset_to_line(&line_starts, err.location().start() as usize));
-    }
-    error_lines.sort_unstable();
-    error_lines.dedup();
-    let has_syntax_error = !error_lines.is_empty() || !cccc_report.parse_errors.is_empty();
-    if has_syntax_error && error_lines.is_empty() {
-        error_lines.push(1);
-    }
-
-    let mut comments = Vec::new();
-    for c in result.comments() {
-        let loc = c.location();
-        let start = loc.start() as usize;
-        let end = (loc.end() as usize).min(source.len());
-        if start <= end {
-            comments.push(UComment {
-                text: source[start..end].to_string(),
-                line: offset_to_line(&line_starts, start),
-            });
-        }
-    }
+    let (has_syntax_error, error_lines) =
+        collect_prism_errors(&result, &line_starts, !cccc_report.parse_errors.is_empty());
+    let comments = collect_prism_comments(&result, &source, &line_starts);
     let suppressions = parse_suppressions(&comments);
 
     let mut builder = PrismUastBuilder::new(&source, &line_starts);
-    {
-        let root_node = result.node();
-        builder.visit(&root_node);
-    }
+    builder.visit(&result.node());
     drop(result);
 
+    let line_count = source.lines().count().max(1);
     let root = UNode {
         kind: UKind::Program,
         raw_kind: "program".into(),
@@ -77,7 +99,7 @@ pub fn parse_ruby_with_prism_and_cccc(
             start_byte: 0,
             end_byte: source.len(),
             start_line: 1,
-            end_line: source.lines().count().max(1),
+            end_line: line_count,
         },
         text_snippet: None,
         field_name: None,
@@ -87,26 +109,13 @@ pub fn parse_ruby_with_prism_and_cccc(
     let mut functions = Vec::new();
     extract_functions_from_root(&root, &source, &mut functions);
 
-    // Deduplicate imports while keeping first occurrence line
-    let mut seen_imports: HashSet<String> = HashSet::new();
-    let defined_paths = builder.defined_paths;
-    let imports: Vec<UImport> = builder
-        .imports
-        .into_iter()
-        .filter(|imp| {
-            !defined_paths.contains(&imp.raw_specifier)
-                && seen_imports.insert(imp.raw_specifier.clone())
-        })
-        .collect();
-
-    let mut defined_types: Vec<String> = defined_paths.into_iter().collect();
+    let imports = deduplicate_imports(builder.imports, &builder.defined_paths);
+    let mut defined_types: Vec<String> = builder.defined_paths.into_iter().collect();
     defined_types.sort();
     let superclasses = builder.superclasses;
     let superclass_imports = builder.superclass_imports;
     let mixin_imports = builder.mixin_imports;
     let is_module_only = builder.module_count > 0 && builder.class_count == 0;
-
-    let line_count = source.lines().count().max(1);
 
     Ok(UFile {
         rel_path,
@@ -313,6 +322,65 @@ impl<'a> PrismUastBuilder<'a> {
                 .join("/");
             self.defined_paths.insert(format!("zeitwerk:{full}"));
         }
+    }
+
+    fn record_require_imports(&mut self, method_name: &str, node: &CallNode<'_>, line: usize) {
+        let Some(args) = node.arguments() else { return };
+        for arg in &args.arguments() {
+            let Some(s) = arg.as_string_node() else { continue };
+            let raw = String::from_utf8_lossy(s.unescaped()).trim().to_string();
+            if raw.is_empty() {
+                continue;
+            }
+            let spec = if method_name == "require_relative" && !raw.starts_with('.') {
+                format!("./{raw}")
+            } else {
+                raw
+            };
+            self.imports.push(UImport {
+                raw_specifier: spec,
+                line,
+            });
+        }
+    }
+
+    fn record_mixin_imports(&mut self, node: &CallNode<'_>, line: usize) {
+        let Some(args) = node.arguments() else { return };
+        for arg in &args.arguments() {
+            if arg.as_constant_read_node().is_none() && arg.as_constant_path_node().is_none() {
+                continue;
+            }
+            let aloc = arg.location();
+            let cname = self.slice(aloc.start() as usize, aloc.end() as usize).to_string();
+            let specs = self.record_zeitwerk_const(&cname, line);
+            self.mixin_imports.extend(specs);
+        }
+    }
+
+    fn emit_unary_not_call(&mut self, node: &CallNode<'_>) {
+        let loc = node.location();
+        let span = self.span_of(loc.start() as usize, loc.end() as usize);
+        let mut children = vec![UNode {
+            kind: UKind::Other,
+            raw_kind: "!".into(),
+            span: span.clone(),
+            text_snippet: Some("!".into()),
+            field_name: Some("operator".into()),
+            children: Vec::new(),
+        }];
+        children.extend(self.collect(|b| {
+            if let Some(recv) = node.receiver() {
+                b.visit(&recv);
+            }
+        }));
+        self.emit(UNode {
+            kind: UKind::Other,
+            raw_kind: "unary".into(),
+            span,
+            text_snippet: Some("!".into()),
+            field_name: None,
+            children,
+        });
     }
 }
 
@@ -1135,61 +1203,15 @@ impl<'pr> Visit<'pr> for PrismUastBuilder<'_> {
         let method_name = String::from_utf8_lossy(node.name().as_slice()).into_owned();
         let line = offset_to_line(self.line_starts, loc.start() as usize);
 
-        // Extract `require`, `require_relative`, `include`, `extend`, `prepend`
         if matches!(method_name.as_str(), "require_relative" | "require") {
-            if let Some(args) = node.arguments() {
-                for arg in &args.arguments() {
-                    if let Some(s) = arg.as_string_node() {
-                        let raw = String::from_utf8_lossy(s.unescaped()).trim().to_string();
-                        if !raw.is_empty() {
-                            let spec = if method_name == "require_relative" && !raw.starts_with('.') {
-                                format!("./{raw}")
-                            } else {
-                                raw
-                            };
-                            self.imports.push(UImport {
-                                raw_specifier: spec,
-                                line,
-                            });
-                        }
-                    }
-                }
-            }
-        } else if matches!(method_name.as_str(), "include" | "extend" | "prepend")
-            && let Some(args) = node.arguments() {
-                for arg in &args.arguments() {
-                    if arg.as_constant_read_node().is_some() || arg.as_constant_path_node().is_some() {
-                        let aloc = arg.location();
-                        let cname = self.slice(aloc.start() as usize, aloc.end() as usize).to_string();
-                        let specs = self.record_zeitwerk_const(&cname, line);
-                        self.mixin_imports.extend(specs);
-                    }
-                }
-            }
+            self.record_require_imports(&method_name, node, line);
+        } else if matches!(method_name.as_str(), "include" | "extend" | "prepend") {
+            self.record_mixin_imports(node, line);
+        }
 
         // Unary `!expr` or `not expr` in Prism is a CallNode named "!"
         if method_name == "!" && node.arguments().is_none() {
-            let mut children = vec![UNode {
-                kind: UKind::Other,
-                raw_kind: "!".into(),
-                span: self.span_of(loc.start() as usize, loc.end() as usize),
-                text_snippet: Some("!".into()),
-                field_name: Some("operator".into()),
-                children: Vec::new(),
-            }];
-            children.extend(self.collect(|b| {
-                if let Some(recv) = node.receiver() {
-                    b.visit(&recv);
-                }
-            }));
-            self.emit(UNode {
-                kind: UKind::Other,
-                raw_kind: "unary".into(),
-                span: self.span_of(loc.start() as usize, loc.end() as usize),
-                text_snippet: Some("!".into()),
-                field_name: None,
-                children,
-            });
+            self.emit_unary_not_call(node);
             return;
         }
 

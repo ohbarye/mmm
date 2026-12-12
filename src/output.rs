@@ -11,6 +11,140 @@ use std::time::{SystemTime, UNIX_EPOCH};
 pub const TOOL_NAME: &str = "mmm";
 pub const TOOL_VERSION: &str = env!("CARGO_PKG_VERSION");
 
+fn build_pagination_action(
+    target: &str,
+    pagination: &Pagination,
+    diff_base: Option<&str>,
+) -> NextAction {
+    let next_offset = pagination.offset + pagination.returned;
+    let mut params = BTreeMap::new();
+    params.insert(
+        "offset".into(),
+        ParamSpec {
+            value: Some(json!(next_offset)),
+            default: Some(json!(0)),
+            r#enum: vec![],
+            description: "Next page offset for remaining findings".into(),
+        },
+    );
+    params.insert(
+        "limit".into(),
+        ParamSpec {
+            value: Some(json!(pagination.limit)),
+            default: Some(json!(20)),
+            r#enum: vec![],
+            description: "Max findings per page".into(),
+        },
+    );
+    let diff_flag = diff_base
+        .map(|b| {
+            if b.is_empty() {
+                " --diff".to_string()
+            } else {
+                format!(" --diff {b}")
+            }
+        })
+        .unwrap_or_default();
+    NextAction {
+        id: "fetch_next_page".into(),
+        command: format!(
+            "mmm check {target}{diff_flag} --offset {next_offset} --limit {}",
+            pagination.limit
+        ),
+        reason: format!(
+            "Showing {}/{} findings; fetch the next page without shell piping.",
+            pagination.returned, pagination.total
+        ),
+        params,
+    }
+}
+
+fn build_inspect_hotspot_action(target: &str, top: &Finding) -> NextAction {
+    let mut params = BTreeMap::new();
+    params.insert(
+        "file".into(),
+        ParamSpec {
+            value: Some(json!(top.location.file)),
+            default: None,
+            r#enum: vec![],
+            description: "File path to inspect".into(),
+        },
+    );
+    params.insert(
+        "context".into(),
+        ParamSpec {
+            value: Some(json!(3)),
+            default: Some(json!(0)),
+            r#enum: vec![],
+            description: "Surrounding lines of source code to embed".into(),
+        },
+    );
+    let sym_part = top
+        .location
+        .symbol
+        .as_deref()
+        .map(|s| format!(" --symbol {s}"))
+        .unwrap_or_default();
+    NextAction {
+        id: "inspect_top_hotspot".into(),
+        command: format!(
+            "mmm check {target} --file {}{sym_part} -C 3",
+            top.location.file
+        ),
+        reason: format!(
+            "Inspect top-ranked {} finding ({}) with inline source context.",
+            top.layer.as_str(),
+            top.rule_id
+        ),
+        params,
+    }
+}
+
+fn build_macro_focus_action(target: &str) -> NextAction {
+    let mut params = BTreeMap::new();
+    params.insert(
+        "layer".into(),
+        ParamSpec {
+            value: Some(json!("macro")),
+            default: None,
+            r#enum: vec!["micro".into(), "meso".into(), "macro".into(), "syntax".into()],
+            description: "Filter findings to one diagnostic layer".into(),
+        },
+    );
+    NextAction {
+        id: "focus_modular_mirage".into(),
+        command: format!("mmm check {target} --layer macro"),
+        reason: "Address cross-file Modular Mirage debt first so local refactors do not scatter code further.".into(),
+        params,
+    }
+}
+
+fn build_refactor_loop_actions(target: &str) -> [NextAction; 2] {
+    let snapshot_action = NextAction {
+        id: "save_baseline_before_refactor".into(),
+        command: format!("mmm snapshot {target}"),
+        reason: "Capture current metric distributions and finding counts in .mmm/baseline.json before editing so the retention gate can verify exact deltas.".into(),
+        params: BTreeMap::new(),
+    };
+    let mut params = BTreeMap::new();
+    params.insert(
+        "verify-cmd".into(),
+        ParamSpec {
+            value: None,
+            default: None,
+            r#enum: vec![],
+            description: "Shell command that runs the project's test suite (must exit 0)".into(),
+        },
+    );
+    let verify_action = NextAction {
+        id: "verify_after_refactor".into(),
+        command: format!("mmm verify {target} --verify-cmd \"<test-command>\""),
+        reason: "Run tests and compare exact metric/count deltas against baseline; rejects regressions and local-for-macro Modular Mirage trade-offs.".into(),
+        params,
+    };
+    [snapshot_action, verify_action]
+}
+
 pub fn build_check_next_actions(
     target: &str,
     summary: &Summary,
@@ -19,131 +153,18 @@ pub fn build_check_next_actions(
     diff_base: Option<&str>,
 ) -> Vec<NextAction> {
     let mut actions = Vec::new();
-
     if pagination.has_more {
-        let next_offset = pagination.offset + pagination.returned;
-        let mut params = BTreeMap::new();
-        params.insert(
-            "offset".into(),
-            ParamSpec {
-                value: Some(json!(next_offset)),
-                default: Some(json!(0)),
-                r#enum: vec![],
-                description: "Next page offset for remaining findings".into(),
-            },
-        );
-        params.insert(
-            "limit".into(),
-            ParamSpec {
-                value: Some(json!(pagination.limit)),
-                default: Some(json!(20)),
-                r#enum: vec![],
-                description: "Max findings per page".into(),
-            },
-        );
-        let diff_flag = diff_base
-            .map(|b| if b.is_empty() { " --diff".to_string() } else { format!(" --diff {b}") })
-            .unwrap_or_default();
-        actions.push(NextAction {
-            id: "fetch_next_page".into(),
-            command: format!(
-                "mmm check {target}{diff_flag} --offset {next_offset} --limit {}",
-                pagination.limit
-            ),
-            reason: format!(
-                "Showing {}/{} findings; fetch the next page without shell piping.",
-                pagination.returned, pagination.total
-            ),
-            params,
-        });
+        actions.push(build_pagination_action(target, pagination, diff_base));
     }
-
     if let Some(top) = page_findings.first() {
-        let mut params = BTreeMap::new();
-        params.insert(
-            "file".into(),
-            ParamSpec {
-                value: Some(json!(top.location.file)),
-                default: None,
-                r#enum: vec![],
-                description: "File path to inspect".into(),
-            },
-        );
-        params.insert(
-            "context".into(),
-            ParamSpec {
-                value: Some(json!(3)),
-                default: Some(json!(0)),
-                r#enum: vec![],
-                description: "Surrounding lines of source code to embed".into(),
-            },
-        );
-        let sym_part = top
-            .location
-            .symbol
-            .as_deref()
-            .map(|s| format!(" --symbol {s}"))
-            .unwrap_or_default();
-        actions.push(NextAction {
-            id: "inspect_top_hotspot".into(),
-            command: format!(
-                "mmm check {target} --file {}{sym_part} -C 3",
-                top.location.file
-            ),
-            reason: format!(
-                "Inspect top-ranked {} finding ({}) with inline source context.",
-                top.layer.as_str(),
-                top.rule_id
-            ),
-            params,
-        });
+        actions.push(build_inspect_hotspot_action(target, top));
     }
-
     if summary.by_layer.get("macro").copied().unwrap_or(0) > 0 {
-        let mut params = BTreeMap::new();
-        params.insert(
-            "layer".into(),
-            ParamSpec {
-                value: Some(json!("macro")),
-                default: None,
-                r#enum: vec!["micro".into(), "meso".into(), "macro".into(), "syntax".into()],
-                description: "Filter findings to one diagnostic layer".into(),
-            },
-        );
-        actions.push(NextAction {
-            id: "focus_modular_mirage".into(),
-            command: format!("mmm check {target} --layer macro"),
-            reason: "Address cross-file Modular Mirage debt first so local refactors do not scatter code further.".into(),
-            params,
-        });
+        actions.push(build_macro_focus_action(target));
     }
-
     if summary.total_findings > 0 {
-        actions.push(NextAction {
-            id: "save_baseline_before_refactor".into(),
-            command: format!("mmm snapshot {target}"),
-            reason: "Capture current metric distributions and finding counts in .mmm/baseline.json before editing so the retention gate can verify exact deltas.".into(),
-            params: BTreeMap::new(),
-        });
-
-        let mut params = BTreeMap::new();
-        params.insert(
-            "verify-cmd".into(),
-            ParamSpec {
-                value: None,
-                default: None,
-                r#enum: vec![],
-                description: "Shell command that runs the project's test suite (must exit 0)".into(),
-            },
-        );
-        actions.push(NextAction {
-            id: "verify_after_refactor".into(),
-            command: format!("mmm verify {target} --verify-cmd \"<test-command>\""),
-            reason: "Run tests and compare exact metric/count deltas against baseline; rejects regressions and local-for-macro Modular Mirage trade-offs.".into(),
-            params,
-        });
+        actions.extend(build_refactor_loop_actions(target));
     }
-
     actions
 }
 
@@ -267,8 +288,7 @@ pub fn render_check_sarif(report: &CheckReport) -> String {
     serde_json::to_string_pretty(&sarif).unwrap_or_else(|_| "{}".into())
 }
 
-pub fn render_check_human(report: &CheckReport) -> String {
-    let mut out = String::new();
+fn render_human_summary_header(out: &mut String, report: &CheckReport) {
     let s = &report.summary;
     out.push_str(&format!(
         "mmm v{} | target: {} | status: {}\n",
@@ -299,6 +319,9 @@ pub fn render_check_human(report: &CheckReport) -> String {
         s.by_layer.get("meso").copied().unwrap_or(0),
         s.by_layer.get("macro").copied().unwrap_or(0),
     ));
+}
+
+fn render_human_metrics(out: &mut String, s: &Summary) {
     let fm = &s.function_metrics;
     out.push_str(&format!(
         "  cognitive  => sum={} mean={:.2} p50={} p90={} p95={} max={}\n",
@@ -350,7 +373,10 @@ pub fn render_check_human(report: &CheckReport) -> String {
             diff.by_severity.get("warning").copied().unwrap_or(0),
         ));
     }
+}
 
+fn render_human_package_graph(out: &mut String, s: &Summary) {
+    let gm = &s.graph_metrics;
     if !gm.packages.is_empty() {
         out.push_str("\nArchitectural Package Coupling (top by edge activity):\n");
         for p in gm.packages.iter().take(8) {
@@ -360,77 +386,86 @@ pub fn render_check_human(report: &CheckReport) -> String {
             ));
         }
     }
-    if !gm.package_cycles.is_empty() {
-        out.push_str("\nPackage-Level Dependency Cycles (smallest reverse edges first):\n");
-        for (idx, cyc) in gm.package_cycles.iter().enumerate() {
-            out.push_str(&format!(
-                "  SCC #{} ({} packages): {}\n",
-                idx + 1,
-                cyc.packages.len(),
-                cyc.packages.join(", ")
-            ));
-            for e in cyc.edge_counts.iter().take(6) {
-                let sample = e
-                    .sample_edges
-                    .first()
-                    .map(|s| format!(" e.g. {s}"))
-                    .unwrap_or_default();
-                out.push_str(&format!(
-                    "    {} -> {}: {} edge(s){}\n",
-                    e.from, e.to, e.edges, sample
-                ));
-            }
-            if cyc.edge_counts.len() > 6 {
-                out.push_str(&format!(
-                    "    ... ({} more package edges)\n",
-                    cyc.edge_counts.len() - 6
-                ));
-            }
-        }
+    if gm.package_cycles.is_empty() {
+        return;
     }
-
-    if !report.top_functions.is_empty() {
-        out.push_str("\nTop Complex Functions:\n");
-        for m in &report.top_functions {
+    out.push_str("\nPackage-Level Dependency Cycles (smallest reverse edges first):\n");
+    for (idx, cyc) in gm.package_cycles.iter().enumerate() {
+        out.push_str(&format!(
+            "  SCC #{} ({} packages): {}\n",
+            idx + 1,
+            cyc.packages.len(),
+            cyc.packages.join(", ")
+        ));
+        for e in cyc.edge_counts.iter().take(6) {
+            let sample = e
+                .sample_edges
+                .first()
+                .map(|s| format!(" e.g. {s}"))
+                .unwrap_or_default();
+            out.push_str(&format!("    {} -> {}: {} edge(s){}\n", e.from, e.to, e.edges, sample));
+        }
+        if cyc.edge_counts.len() > 6 {
             out.push_str(&format!(
-                "  - {}:{} ({}) [{}] cognitive={} cyclomatic={} nesting={} lines={}\n",
-                m.file, m.start_line, m.name, m.language, m.cognitive, m.cyclomatic, m.max_nesting, m.effective_lines
+                "    ... ({} more package edges)\n",
+                cyc.edge_counts.len() - 6
             ));
         }
     }
+}
 
+fn render_human_top_functions(out: &mut String, report: &CheckReport) {
+    if report.top_functions.is_empty() {
+        return;
+    }
+    out.push_str("\nTop Complex Functions:\n");
+    for m in &report.top_functions {
+        out.push_str(&format!(
+            "  - {}:{} ({}) [{}] cognitive={} cyclomatic={} nesting={} lines={}\n",
+            m.file, m.start_line, m.name, m.language, m.cognitive, m.cyclomatic, m.max_nesting, m.effective_lines
+        ));
+    }
+}
+
+fn render_human_findings(out: &mut String, report: &CheckReport) {
     if report.findings.is_empty() {
         out.push_str("\nNo findings in the selected scope.\n");
-    } else {
-        out.push_str(&format!("\n{}\n", report.pagination.summary_hint));
-        for f in &report.findings {
-            let sym = f
-                .location
-                .symbol
-                .as_deref()
-                .map(|n| format!(" ({n})"))
-                .unwrap_or_default();
-            out.push_str(&format!(
-                "- [{:?}/{}] {} {}:{}..{}{}\n    {}\n    Fix: {}\n",
-                f.severity,
-                f.layer.as_str(),
-                f.rule_id,
-                f.location.file,
-                f.location.start_line,
-                f.location.end_line,
-                sym,
-                f.message,
-                f.fix_hint
-            ));
-            if !f.context.is_empty() {
-                for c in &f.context {
-                    let marker = if c.highlight { ">" } else { " " };
-                    out.push_str(&format!("    {} {:>4} | {}\n", marker, c.line, c.text));
-                }
-            }
+        return;
+    }
+    out.push_str(&format!("\n{}\n", report.pagination.summary_hint));
+    for f in &report.findings {
+        let sym = f
+            .location
+            .symbol
+            .as_deref()
+            .map(|n| format!(" ({n})"))
+            .unwrap_or_default();
+        out.push_str(&format!(
+            "- [{:?}/{}] {} {}:{}..{}{}\n    {}\n    Fix: {}\n",
+            f.severity,
+            f.layer.as_str(),
+            f.rule_id,
+            f.location.file,
+            f.location.start_line,
+            f.location.end_line,
+            sym,
+            f.message,
+            f.fix_hint
+        ));
+        for c in &f.context {
+            let marker = if c.highlight { ">" } else { " " };
+            out.push_str(&format!("    {} {:>4} | {}\n", marker, c.line, c.text));
         }
     }
+}
 
+pub fn render_check_human(report: &CheckReport) -> String {
+    let mut out = String::new();
+    render_human_summary_header(&mut out, report);
+    render_human_metrics(&mut out, &report.summary);
+    render_human_package_graph(&mut out, &report.summary);
+    render_human_top_functions(&mut out, report);
+    render_human_findings(&mut out, report);
     if !report.next_actions.is_empty() {
         out.push_str("\nNext actions:\n");
         for a in &report.next_actions {
@@ -508,6 +543,76 @@ pub fn write_log_file(base_dir: &Path, prefix: &str, content: &str) -> Result<Pa
     Ok(path)
 }
 
+fn schema_check_args() -> serde_json::Value {
+    json!([
+        { "name": "path", "type": "path", "default": ".", "description": "Target directory or source file" },
+        { "name": "--lang", "type": "list<string>", "description": "Restrict analysis to languages (comma-separated, e.g. ruby,ts)" },
+        { "name": "--exclude-lang", "type": "list<string>", "description": "Exclude languages (comma-separated)" },
+        { "name": "--exclude", "type": "repeatable<glob>", "description": "Exclude file paths matching glob (e.g. spec/**)" },
+        { "name": "--include-tests", "type": "bool", "default": false, "description": "Include test/spec/migration/seed files (excluded by default)" },
+        { "name": "--boundary", "type": "repeatable<glob>", "description": "Intentionally isolated domain boundary glob (e.g. app/**/billing/**)" },
+        { "name": "--config", "type": "optional<path>", "description": "Explicit mmm.toml path (overrides auto-discovery)" },
+        { "name": "--no-config", "type": "bool", "default": false, "description": "Ignore mmm.toml / .mmm.toml" },
+        { "name": "--diff", "type": "optional<string>", "description": "Limit findings to git diff and populate summary.diff counts" },
+        { "name": "--limit", "type": "usize", "default": 20, "description": "Maximum findings returned in one page" },
+        { "name": "--offset", "type": "usize", "default": 0, "description": "Pagination offset" },
+        { "name": "--file", "type": "optional<string>", "description": "Filter findings matching file path substring" },
+        { "name": "--symbol", "type": "optional<string>", "description": "Filter findings matching function/symbol substring" },
+        { "name": "--layer", "type": "enum", "enum": ["micro", "meso", "macro", "syntax"], "description": "Filter findings to one layer" },
+        { "name": "-C, --context", "type": "usize", "default": 0, "description": "Include N surrounding source code lines per finding" },
+        { "name": "--format", "type": "enum", "default": "json", "enum": ["json", "jsonl", "sarif", "simple", "human"], "description": "Output format" },
+        { "name": "--compact", "type": "bool", "default": false, "description": "Emit compact single-line JSON (lowest token usage)" },
+        { "name": "--human", "type": "bool", "default": false, "description": "Shorthand for --format human" },
+        { "name": "--fail-on", "type": "optional<enum>", "enum": ["info", "warning", "error", "critical"], "description": "Fail loudly (exit 2) if any finding in scope meets or exceeds this severity" },
+        { "name": "--max-cognitive", "type": "optional<usize>", "description": "Cognitive complexity threshold & exit gate (cccc-style)" },
+        { "name": "--max-cyclomatic", "type": "optional<usize>", "description": "Cyclomatic complexity threshold & exit gate (cccc-style)" },
+        { "name": "--top-cognitive", "type": "optional<usize>", "description": "Include top-N most cognitively complex functions across files" },
+        { "name": "--top-cyclomatic", "type": "optional<usize>", "description": "Include top-N most cyclomatically complex functions across files" },
+        { "name": "--cache", "type": "bool", "default": false, "description": "Enable content-hash parse cache (.mmm/cache.json)" },
+        { "name": "--no-cache", "type": "bool", "default": false, "description": "Disable cache even if enabled in mmm.toml" },
+        { "name": "-j, --jobs", "type": "optional<usize>", "description": "Parallel Rayon worker threads (default: logical CPUs)" },
+        { "name": "--no-git", "type": "bool", "default": false, "description": "Disable Git co-change and churn analysis" }
+    ])
+}
+
+fn schema_commands() -> serde_json::Value {
+    json!([
+        {
+            "name": "check",
+            "summary": "Analyze a repository or file across Micro (cognitive/cyclomatic/boolean complexity), Meso (block-spanning bloat/branches/AST stubs), and Macro (Modular Mirage clones, dependency/package cycles, SDP, Git coupling/hotspots).",
+            "args": schema_check_args()
+        },
+        {
+            "name": "snapshot",
+            "summary": "Save a baseline metric & finding snapshot (.mmm/baseline.json) before starting an autonomous refactoring loop.",
+            "args": [
+                { "name": "path", "type": "path", "default": ".", "description": "Target directory" },
+                { "name": "--out", "type": "path", "default": ".mmm/baseline.json", "description": "Output baseline JSON path" }
+            ]
+        },
+        {
+            "name": "verify",
+            "summary": "Retention gate: execute --verify-cmd tests and compare exact metric/count deltas against baseline; rejects test failures and local-for-macro regressions.",
+            "args": [
+                { "name": "path", "type": "path", "default": ".", "description": "Target directory" },
+                { "name": "--verify-cmd", "type": "string", "required": true, "description": "Shell command to run test suite" },
+                { "name": "--baseline", "type": "path", "default": ".mmm/baseline.json", "description": "Baseline snapshot file" },
+                { "name": "--human", "type": "bool", "default": false, "description": "Human-readable output" }
+            ]
+        },
+        {
+            "name": "schema",
+            "summary": "Emit complete self-describing CLI and rule schema as JSON.",
+            "args": []
+        },
+        {
+            "name": "skill",
+            "summary": "Generate an up-to-date Agent SKILL.md directly from the CLI definition.",
+            "args": []
+        }
+    ])
+}
+
 pub fn generate_schema_json() -> serde_json::Value {
     let langs: Vec<serde_json::Value> = SourceLang::ALL
         .iter()
@@ -540,69 +645,7 @@ pub fn generate_schema_json() -> serde_json::Value {
             "# mmm-ignore: rule-id-1, rule-id-2",
             "// mmm-ignore-next-line: rule-id"
         ],
-        "commands": [
-            {
-                "name": "check",
-                "summary": "Analyze a repository or file across Micro (cognitive/cyclomatic/boolean complexity), Meso (block-spanning bloat/branches/AST stubs), and Macro (Modular Mirage clones, dependency/package cycles, SDP, Git coupling/hotspots).",
-                "args": [
-                    { "name": "path", "type": "path", "default": ".", "description": "Target directory or source file" },
-                    { "name": "--lang", "type": "list<string>", "description": "Restrict analysis to languages (comma-separated, e.g. ruby,ts)" },
-                    { "name": "--exclude-lang", "type": "list<string>", "description": "Exclude languages (comma-separated)" },
-                    { "name": "--exclude", "type": "repeatable<glob>", "description": "Exclude file paths matching glob (e.g. spec/**)" },
-                    { "name": "--include-tests", "type": "bool", "default": false, "description": "Include test/spec/migration/seed files (excluded by default)" },
-                    { "name": "--boundary", "type": "repeatable<glob>", "description": "Intentionally isolated domain boundary glob (e.g. app/**/billing/**)" },
-                    { "name": "--config", "type": "optional<path>", "description": "Explicit mmm.toml path (overrides auto-discovery)" },
-                    { "name": "--no-config", "type": "bool", "default": false, "description": "Ignore mmm.toml / .mmm.toml" },
-                    { "name": "--diff", "type": "optional<string>", "description": "Limit findings to git diff and populate summary.diff counts" },
-                    { "name": "--limit", "type": "usize", "default": 20, "description": "Maximum findings returned in one page" },
-                    { "name": "--offset", "type": "usize", "default": 0, "description": "Pagination offset" },
-                    { "name": "--file", "type": "optional<string>", "description": "Filter findings matching file path substring" },
-                    { "name": "--symbol", "type": "optional<string>", "description": "Filter findings matching function/symbol substring" },
-                    { "name": "--layer", "type": "enum", "enum": ["micro", "meso", "macro", "syntax"], "description": "Filter findings to one layer" },
-                    { "name": "-C, --context", "type": "usize", "default": 0, "description": "Include N surrounding source code lines per finding" },
-                    { "name": "--format", "type": "enum", "default": "json", "enum": ["json", "jsonl", "sarif", "simple", "human"], "description": "Output format" },
-                    { "name": "--compact", "type": "bool", "default": false, "description": "Emit compact single-line JSON (lowest token usage)" },
-                    { "name": "--human", "type": "bool", "default": false, "description": "Shorthand for --format human" },
-                    { "name": "--fail-on", "type": "optional<enum>", "enum": ["info", "warning", "error", "critical"], "description": "Fail loudly (exit 2) if any finding in scope meets or exceeds this severity" },
-                    { "name": "--max-cognitive", "type": "optional<usize>", "description": "Cognitive complexity threshold & exit gate (cccc-style)" },
-                    { "name": "--max-cyclomatic", "type": "optional<usize>", "description": "Cyclomatic complexity threshold & exit gate (cccc-style)" },
-                    { "name": "--top-cognitive", "type": "optional<usize>", "description": "Include top-N most cognitively complex functions across files" },
-                    { "name": "--top-cyclomatic", "type": "optional<usize>", "description": "Include top-N most cyclomatically complex functions across files" },
-                    { "name": "--cache", "type": "bool", "default": false, "description": "Enable content-hash parse cache (.mmm/cache.json)" },
-                    { "name": "--no-cache", "type": "bool", "default": false, "description": "Disable cache even if enabled in mmm.toml" },
-                    { "name": "-j, --jobs", "type": "optional<usize>", "description": "Parallel Rayon worker threads (default: logical CPUs)" },
-                    { "name": "--no-git", "type": "bool", "default": false, "description": "Disable Git co-change and churn analysis" }
-                ]
-            },
-            {
-                "name": "snapshot",
-                "summary": "Save a baseline metric & finding snapshot (.mmm/baseline.json) before starting an autonomous refactoring loop.",
-                "args": [
-                    { "name": "path", "type": "path", "default": ".", "description": "Target directory" },
-                    { "name": "--out", "type": "path", "default": ".mmm/baseline.json", "description": "Output baseline JSON path" }
-                ]
-            },
-            {
-                "name": "verify",
-                "summary": "Retention gate: execute --verify-cmd tests and compare exact metric/count deltas against baseline; rejects test failures and local-for-macro regressions.",
-                "args": [
-                    { "name": "path", "type": "path", "default": ".", "description": "Target directory" },
-                    { "name": "--verify-cmd", "type": "string", "required": true, "description": "Shell command to run test suite" },
-                    { "name": "--baseline", "type": "path", "default": ".mmm/baseline.json", "description": "Baseline snapshot file" },
-                    { "name": "--human", "type": "bool", "default": false, "description": "Human-readable output" }
-                ]
-            },
-            {
-                "name": "schema",
-                "summary": "Emit complete self-describing CLI and rule schema as JSON.",
-                "args": []
-            },
-            {
-                "name": "skill",
-                "summary": "Generate an up-to-date Agent SKILL.md directly from the CLI definition.",
-                "args": []
-            }
-        ],
+        "commands": schema_commands(),
         "rules": rule_catalog()
     })
 }

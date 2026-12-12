@@ -4,98 +4,116 @@ use crate::uast::{UFile, UKind, UNode};
 use serde_json::json;
 use std::collections::BTreeMap;
 
+fn build_long_method_finding(
+    file: &UFile,
+    func: &crate::uast::UFunction,
+    threshold: usize,
+    seq: usize,
+) -> Finding {
+    let sev = if func.effective_lines >= threshold + 40 {
+        Severity::Error
+    } else {
+        Severity::Warning
+    };
+    let mut metrics = BTreeMap::new();
+    metrics.insert("effective_lines".into(), json!(func.effective_lines));
+    metrics.insert("threshold".into(), json!(threshold));
+    Finding {
+        id: format!("meso-{}-{}", file.rel_path, seq),
+        rule_id: "long-method".into(),
+        layer: Layer::Meso,
+        severity: sev,
+        message: format!(
+            "Long Method: '{}' spans {} effective lines (threshold {}).",
+            func.name, func.effective_lines, threshold
+        ),
+        fix_hint: format!(
+            "Decompose '{}' into cohesive private helpers within the same module (avoid scattering single-use helpers into new files).",
+            func.name
+        ),
+        location: Location {
+            file: file.rel_path.clone(),
+            start_line: func.span.start_line,
+            end_line: func.span.end_line,
+            symbol: Some(func.name.clone()),
+        },
+        related_locations: Vec::new(),
+        metrics,
+        context: Vec::new(),
+        in_diff: false,
+    }
+}
+
+fn build_too_many_branches_finding(
+    file: &UFile,
+    func: &crate::uast::UFunction,
+    branches: usize,
+    threshold: usize,
+    seq: usize,
+) -> Finding {
+    let sev = if branches >= threshold + 6 {
+        Severity::Error
+    } else {
+        Severity::Warning
+    };
+    let mut metrics = BTreeMap::new();
+    metrics.insert("branch_count".into(), json!(branches));
+    metrics.insert("threshold".into(), json!(threshold));
+    Finding {
+        id: format!("meso-{}-{}", file.rel_path, seq),
+        rule_id: "too-many-branches".into(),
+        layer: Layer::Meso,
+        severity: sev,
+        message: format!(
+            "Too Many Branches: '{}' contains {} branching paths (threshold {}).",
+            func.name, branches, threshold
+        ),
+        fix_hint: format!(
+            "Replace repetitive conditional branches in '{}' with a dispatch map/lookup table or domain state handler.",
+            func.name
+        ),
+        location: Location {
+            file: file.rel_path.clone(),
+            start_line: func.span.start_line,
+            end_line: func.span.end_line,
+            symbol: Some(func.name.clone()),
+        },
+        related_locations: Vec::new(),
+        metrics,
+        context: Vec::new(),
+        in_diff: false,
+    }
+}
+
 pub fn analyze_file_meso(file: &UFile, thresholds: &ThresholdConfig) -> Vec<Finding> {
     let mut findings = Vec::new();
     let mut seq = 0usize;
 
     for func in &file.functions {
-        // 1. Long Method (arXiv:2605.02741 single-file LLM signature)
-        // Skip purely declarative data tables / single-expression literal/schema definitions with zero control flow.
         if func.effective_lines >= thresholds.long_method_lines && !func.is_declarative_data {
             seq += 1;
-            let sev = if func.effective_lines >= thresholds.long_method_lines + 40 {
-                Severity::Error
-            } else {
-                Severity::Warning
-            };
-            let mut metrics = BTreeMap::new();
-            metrics.insert("effective_lines".into(), json!(func.effective_lines));
-            metrics.insert("threshold".into(), json!(thresholds.long_method_lines));
-            findings.push(Finding {
-                id: format!("meso-{}-{}", file.rel_path, seq),
-                rule_id: "long-method".into(),
-                layer: Layer::Meso,
-                severity: sev,
-                message: format!(
-                    "Long Method: '{}' spans {} effective lines (threshold {}).",
-                    func.name, func.effective_lines, thresholds.long_method_lines
-                ),
-                fix_hint: format!(
-                    "Decompose '{}' into cohesive private helpers within the same module (avoid scattering single-use helpers into new files).",
-                    func.name
-                ),
-                location: Location {
-                    file: file.rel_path.clone(),
-                    start_line: func.span.start_line,
-                    end_line: func.span.end_line,
-                    symbol: Some(func.name.clone()),
-                },
-                related_locations: Vec::new(),
-                metrics,
-                context: Vec::new(),
-                in_diff: false,
-            });
+            findings.push(build_long_method_finding(file, func, thresholds.long_method_lines, seq));
         }
 
-        // 2. Too Many Branches (arXiv:2605.02741 multi-file AI degradation)
         let branches = count_branches(&func.node, func.span.start_byte);
         if branches >= thresholds.too_many_branches {
             seq += 1;
-            let sev = if branches >= thresholds.too_many_branches + 6 {
-                Severity::Error
-            } else {
-                Severity::Warning
-            };
-            let mut metrics = BTreeMap::new();
-            metrics.insert("branch_count".into(), json!(branches));
-            metrics.insert("threshold".into(), json!(thresholds.too_many_branches));
-            findings.push(Finding {
-                id: format!("meso-{}-{}", file.rel_path, seq),
-                rule_id: "too-many-branches".into(),
-                layer: Layer::Meso,
-                severity: sev,
-                message: format!(
-                    "Too Many Branches: '{}' contains {} branching paths (threshold {}).",
-                    func.name, branches, thresholds.too_many_branches
-                ),
-                fix_hint: format!(
-                    "Replace repetitive conditional branches in '{}' with a dispatch map/lookup table or domain state handler.",
-                    func.name
-                ),
-                location: Location {
-                    file: file.rel_path.clone(),
-                    start_line: func.span.start_line,
-                    end_line: func.span.end_line,
-                    symbol: Some(func.name.clone()),
-                },
-                related_locations: Vec::new(),
-                metrics,
-                context: Vec::new(),
-                in_diff: false,
-            });
+            findings.push(build_too_many_branches_finding(
+                file,
+                func,
+                branches,
+                thresholds.too_many_branches,
+                seq,
+            ));
         }
 
-        // 3. AI Slop Stubs (AST-only: todo!(), unimplemented!(), NotImplementedError, throw/raise not implemented)
-        detect_ast_stubs(
+        let ctx = StubScanCtx {
             file,
-            &func.name,
-            func.has_control_flow,
-            &func.node,
-            func.span.start_byte,
-            false,
-            &mut seq,
-            &mut findings,
-        );
+            func_name: &func.name,
+            func_has_control_flow: func.has_control_flow,
+            root_start_byte: func.span.start_byte,
+        };
+        detect_ast_stubs(&ctx, &func.node, false, &mut seq, &mut findings);
     }
 
     findings
@@ -117,111 +135,109 @@ fn count_branches(node: &UNode, root_start_byte: usize) -> usize {
             .sum::<usize>()
 }
 
-#[allow(clippy::too_many_arguments)]
-fn detect_ast_stubs(
-    file: &UFile,
-    func_name: &str,
+struct StubScanCtx<'a> {
+    file: &'a UFile,
+    func_name: &'a str,
     func_has_control_flow: bool,
-    node: &UNode,
     root_start_byte: usize,
+}
+
+/// Classifies a Ruby `raise`/`fail` call into `Some((stub_kind, abstract_candidate))` if it is a stub,
+/// or `None` if it is idiomatic abstract OOP or a normal domain error.
+fn classify_ruby_raise_stub(
+    ctx: &StubScanCtx<'_>,
+    node: &UNode,
+    inside_branch: bool,
+) -> Option<(&'static str, bool)> {
+    let file = ctx.file;
+    let slice = &file.source[node.span.start_byte..node.span.end_byte.min(file.source.len())];
+    let lower = slice.to_ascii_lowercase();
+    if contains_exact_word_ci(slice, "todo") {
+        return Some(("ruby_raise_todo", false));
+    }
+
+    let has_not_impl_phrase = lower.contains("not implemented");
+    let is_abstract_contract_msg = is_ruby_abstract_contract_message(&lower);
+    let is_abstract_context =
+        is_abstract_base_file(&file.rel_path) || file.is_module_only || is_abstract_contract_msg;
+
+    if contains_exact_identifier(slice, "NotImplementedError") {
+        if inside_branch || (ctx.func_has_control_flow && !has_not_impl_phrase) {
+            return None;
+        }
+        if is_abstract_context || has_same_file_subclass(file, ctx.root_start_byte) {
+            return None;
+        }
+        return Some(("ruby_raise_not_implemented", !has_not_impl_phrase));
+    }
+
+    if has_not_impl_phrase && !is_abstract_context && !(inside_branch && raises_custom_error_class(slice)) {
+        return Some(("ruby_raise_not_implemented", false));
+    }
+    None
+}
+
+fn check_call_expr_stub(
+    ctx: &StubScanCtx<'_>,
+    node: &UNode,
+    inside_branch: bool,
+    seq: &mut usize,
+    findings: &mut Vec<Finding>,
+) -> bool {
+    let Some(target) = &node.text_snippet else {
+        return false;
+    };
+    let t = target.trim();
+    if matches!(t, "todo" | "unimplemented" | "NotImplementedError") {
+        push_stub(ctx.file, ctx.func_name, node, t, false, seq, findings);
+        return true;
+    }
+    if matches!(t, "raise" | "fail") {
+        if let Some((kind, abstract_candidate)) = classify_ruby_raise_stub(ctx, node, inside_branch) {
+            push_stub(ctx.file, ctx.func_name, node, kind, abstract_candidate, seq, findings);
+        }
+        return true;
+    }
+    false
+}
+
+fn check_throw_statement_stub(
+    ctx: &StubScanCtx<'_>,
+    node: &UNode,
+    seq: &mut usize,
+    findings: &mut Vec<Finding>,
+) -> bool {
+    let slice = &ctx.file.source[node.span.start_byte..node.span.end_byte.min(ctx.file.source.len())];
+    let lower = slice.to_ascii_lowercase();
+    if lower.contains("not implemented")
+        || contains_exact_identifier(slice, "NotImplementedError")
+        || contains_exact_word_ci(slice, "todo")
+    {
+        push_stub(ctx.file, ctx.func_name, node, "throw_not_implemented", false, seq, findings);
+        return true;
+    }
+    false
+}
+
+fn detect_ast_stubs(
+    ctx: &StubScanCtx<'_>,
+    node: &UNode,
     inside_branch: bool,
     seq: &mut usize,
     findings: &mut Vec<Finding>,
 ) {
-    if node.kind == UKind::FunctionDecl && node.span.start_byte != root_start_byte {
+    if node.kind == UKind::FunctionDecl && node.span.start_byte != ctx.root_start_byte {
         return;
     }
 
-    if node.kind == UKind::CallExpr
-        && let Some(target) = &node.text_snippet {
-            let t = target.trim();
-            if matches!(t, "todo" | "unimplemented" | "NotImplementedError") {
-                push_stub(file, func_name, node, t, false, seq, findings);
-                return;
-            }
-            // Ruby `raise NotImplementedError` / `fail "not implemented"`
-            if matches!(t, "raise" | "fail") {
-                let slice = &file.source[node.span.start_byte..node.span.end_byte.min(file.source.len())];
-                let lower = slice.to_ascii_lowercase();
-                let has_exact_not_impl_err = contains_exact_identifier(slice, "NotImplementedError");
-                let has_todo_word = contains_exact_word_ci(slice, "todo");
-                let has_not_impl_phrase = lower.contains("not implemented");
-                let is_abstract_contract_msg = is_ruby_abstract_contract_message(&lower);
+    if node.kind == UKind::CallExpr && check_call_expr_stub(ctx, node, inside_branch, seq, findings) {
+        return;
+    }
 
-                if has_todo_word {
-                    push_stub(file, func_name, node, "ruby_raise_todo", false, seq, findings);
-                    return;
-                }
-
-                if has_exact_not_impl_err {
-                    // Defensive guards inside branches (`raise NotImplementedError if local?`,
-                    // `case ... else raise NotImplementedError end`) or unreachable fallbacks after
-                    // early-return control flow (`return x if cond; raise NotImplementedError`) are not stubs.
-                    if inside_branch || (func_has_control_flow && !has_not_impl_phrase) {
-                        return;
-                    }
-                    // In Ruby (which has no `abstract def`), `raise NotImplementedError` inside a base class,
-                    // concern/module-only mixin, same-file inherited class, or with an explicit subclass-contract
-                    // message is idiomatic OOP.
-                    if is_abstract_base_file(&file.rel_path)
-                        || file.is_module_only
-                        || is_abstract_contract_msg
-                        || has_same_file_subclass(file, root_start_byte)
-                    {
-                        return;
-                    }
-                    // Mark plain `raise NotImplementedError` (without "not implemented" placeholder text)
-                    // as an abstract candidate so cross-file inheritance analysis can suppress it if
-                    // another file actually subclasses or mixes in this file.
-                    let abstract_candidate = !has_not_impl_phrase;
-                    push_stub(
-                        file,
-                        func_name,
-                        node,
-                        "ruby_raise_not_implemented",
-                        abstract_candidate,
-                        seq,
-                        findings,
-                    );
-                    return;
-                }
-
-                if has_not_impl_phrase {
-                    // `raise NoMethodError, 'content is not implemented'` in an abstract base or contract message
-                    if is_abstract_base_file(&file.rel_path)
-                        || file.is_module_only
-                        || is_abstract_contract_msg
-                    {
-                        return;
-                    }
-                    // Custom domain error inside a branch (e.g. `raise CustomNotImplementedError, "Feature not implemented"`)
-                    if inside_branch && raises_custom_error_class(slice) {
-                        return;
-                    }
-                    push_stub(
-                        file,
-                        func_name,
-                        node,
-                        "ruby_raise_not_implemented",
-                        false,
-                        seq,
-                        findings,
-                    );
-                    return;
-                }
-            }
-        }
-
-    if node.raw_kind == "throw_statement" || node.raw_kind == "raise_statement" {
-        let slice = &file.source[node.span.start_byte..node.span.end_byte.min(file.source.len())];
-        let lower = slice.to_ascii_lowercase();
-        if lower.contains("not implemented")
-            || contains_exact_identifier(slice, "NotImplementedError")
-            || contains_exact_word_ci(slice, "todo")
-        {
-            push_stub(file, func_name, node, "throw_not_implemented", false, seq, findings);
-            return;
-        }
+    if matches!(node.raw_kind.as_str(), "throw_statement" | "raise_statement")
+        && check_throw_statement_stub(ctx, node, seq, findings)
+    {
+        return;
     }
 
     let next_branch = inside_branch
@@ -230,16 +246,7 @@ fn detect_ast_stubs(
             UKind::IfStmt | UKind::ElseClause | UKind::MatchArm | UKind::CatchClause | UKind::TernaryExpr
         );
     for child in &node.children {
-        detect_ast_stubs(
-            file,
-            func_name,
-            func_has_control_flow,
-            child,
-            root_start_byte,
-            next_branch,
-            seq,
-            findings,
-        );
+        detect_ast_stubs(ctx, child, next_branch, seq, findings);
     }
 }
 
