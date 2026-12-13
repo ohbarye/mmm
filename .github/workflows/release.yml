@@ -65,7 +65,11 @@ jobs:
           cp "target/${TARGET}/release/mmm" "${STAGE}/mmm"
           cp README.md LICENSE "${STAGE}/"
           tar -czf "${STAGE}.tar.gz" "${STAGE}"
-          shasum -a 256 "${STAGE}.tar.gz" > "${STAGE}.tar.gz.sha256"
+          if command -v shasum >/dev/null 2>&1; then
+            shasum -a 256 "${STAGE}.tar.gz" > "${STAGE}.tar.gz.sha256"
+          else
+            sha256sum "${STAGE}.tar.gz" > "${STAGE}.tar.gz.sha256"
+          fi
 
       - name: Upload release asset artifact
         uses: actions/upload-artifact@v4
@@ -95,6 +99,7 @@ jobs:
       - name: Create or update GitHub Release
         env:
           GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+          GH_REPO: ${{ github.repository }}
           TAG: ${{ inputs.tag || github.ref_name }}
         run: |
           set -euo pipefail
