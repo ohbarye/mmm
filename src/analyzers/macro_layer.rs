@@ -2,7 +2,8 @@ use crate::cache::CachedFileAnalysis;
 use crate::config::ThresholdConfig;
 use crate::git::GitHistorySignals;
 use crate::model::{
-    Finding, Layer, Location, PackageCycleSummary, PackageEdgeSummary, PackageMetrics, Severity,
+    Axis, Finding, Layer, Location, PackageCycleSummary, PackageEdgeSummary, PackageMetrics,
+    Severity,
 };
 use crate::uast::SourceLang;
 use globset::{Glob, GlobMatcher};
@@ -437,6 +438,7 @@ fn build_clone_cluster_finding(
         id: format!("macro-clone-{seq}"),
         rule_id: "cross-file-duplicate-ast".into(),
         layer: Layer::Macro,
+        axis: Axis::Code,
         severity: sev,
         message: format!(
             "Modular Mirage (clone cluster of {}): '{}' ({}:{}) and {} share {:.0}% normalized AST structure across {} files.",
@@ -1112,6 +1114,7 @@ fn build_cycle_finding(
         id: format!("macro-cycle-{seq}"),
         rule_id: "dependency-cycle".into(),
         layer: Layer::Macro,
+        axis: Axis::Coupling,
         severity,
         message,
         fix_hint,
@@ -1168,6 +1171,7 @@ fn detect_sdp_findings(
                 id: format!("macro-sdp-{}", *seq),
                 rule_id: "unstable-dependency".into(),
                 layer: Layer::Macro,
+                axis: Axis::Coupling,
                 severity: Severity::Warning,
                 message: format!(
                     "Modular Mirage (Unstable Dependency): stable module '{src}' (I={src_i:.2}, fan-in={src_ca}) depends on unstable '{dst}' (I={dst_i:.2}, fan-out={dst_ce})."
@@ -1470,6 +1474,7 @@ fn detect_cochange_findings(
             id: format!("macro-cochange-{}", *seq),
             rule_id: "git-cochange-coupling".into(),
             layer: Layer::Macro,
+            axis: Axis::Coupling,
             severity: Severity::Warning,
             message: format!(
                 "Temporal Coupling: '{}' and '{}' co-changed in {} commits (Jaccard={:.2}, Lift={:.1}x, overlap={:.0}%).",
@@ -1593,6 +1598,7 @@ fn detect_churn_hotspot_findings(
             id: format!("macro-churn-{}", *seq),
             rule_id: "git-short-term-churn".into(),
             layer: Layer::Macro,
+            axis: Axis::Complexity,
             severity,
             message: format!(
                 "Change-Complexity Hotspot: '{path}' changed in {commits}/{} non-merge commits (p90={churn_p90}) with max_cognitive={max_cog}, sum_cognitive={sum_cog}, max_cyclomatic={max_cyc}.",

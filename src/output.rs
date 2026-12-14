@@ -365,6 +365,19 @@ fn render_human_metrics(out: &mut String, s: &Summary) {
         gm.cochange_pairs,
         gm.churn_hotspots,
     ));
+    if s.state_metrics.applicable {
+        let st = &s.state_metrics;
+        out.push_str(&format!(
+            "  state      => shared={} class_ivar={} post_ctor_mut={} cross_method_fields={} stateful_classes={} accumulators={} rails_callbacks={}\n",
+            st.shared_write_sites,
+            st.class_level_write_sites,
+            st.post_construction_mutation_sites,
+            st.cross_method_flow_fields,
+            st.stateful_classes,
+            st.accumulator_fields,
+            st.rails.persistence_callback_registrations,
+        ));
+    }
     if let Some(diff) = &s.diff {
         out.push_str(&format!(
             "  diff       => findings_in_diff={} (error: {}, warning: {})\n",
@@ -481,9 +494,14 @@ pub fn render_check_human(report: &CheckReport) -> String {
 pub fn render_verify_human(report: &VerifyReport) -> String {
     let mut out = String::new();
     let s = &report.current_summary;
+    let rule_note = report
+        .decision_rule
+        .as_deref()
+        .map(|r| format!(" ({r})"))
+        .unwrap_or_default();
     out.push_str(&format!(
-        "mmm verify v{} | decision: {}\n",
-        report.version, report.decision
+        "mmm verify v{} | decision: {}{}\n",
+        report.version, report.decision, rule_note
     ));
     out.push_str(&format!(
         "  test_gate: {} (exit {}, {} ms)\n",
@@ -523,6 +541,28 @@ pub fn render_verify_human(report: &VerifyReport) -> String {
             d.dependency_cycles,
             d.clone_clusters,
         ));
+        if let Some(axes) = &d.axes {
+            let state_part = match &axes.state {
+                Some(st) => format!(
+                    "shared:{:+} cls:{:+} mut:{:+} flow:{:+}",
+                    st.shared_write_sites,
+                    st.class_level_write_sites,
+                    st.post_construction_mutation_sites,
+                    st.cross_method_flow_fields
+                ),
+                None => "n/a".into(),
+            };
+            out.push_str(&format!(
+                "  axes     => state({state_part}) | coupling(cyc:{:+} pkg:{:+} sdp:{:+}) | complexity(cog:{:+} br:{:+}) | code(clones:{:+} lines:{:+})\n",
+                axes.coupling.dependency_cycles,
+                axes.coupling.package_cycles_count,
+                axes.coupling.sdp_violations,
+                axes.complexity.cognitive_sum,
+                axes.complexity.cyclomatic_branch_sum,
+                axes.code.clone_clusters,
+                axes.code.effective_lines_sum,
+            ));
+        }
     }
     for r in &report.reasons {
         out.push_str(&format!("  - {r}\n"));
@@ -628,14 +668,14 @@ pub fn generate_schema_json() -> serde_json::Value {
         "tool": TOOL_NAME,
         "version": TOOL_VERSION,
         "design_principles": [
-            "Default to grounded SE & mathematical metrics (McCabe Cyclomatic V(G), Campbell/Sonar Cognitive Complexity, Tarjan SCC file & condensed package cycle detection, Robert C. Martin Ca/Ce/I SDP metrics, exact Prefix-Filtered Jaccard AST similarity, non-merge rename-tracked Git Jaccard+Lift co-change & Churn x Complexity hotspots, exact counts and order-statistic distributions) plus empirically proven domain rules — never arbitrary synthetic scores or grades",
-            "Currently deepest on Ruby/Rails (official Ruby Prism + cccc-rb + Rails Zeitwerk constant-reference graph), with basic Tree-sitter support for TypeScript/TSX, JavaScript, Python, and Rust and room for deeper multi-language engines in the future",
+            "Default to grounded SE & mathematical metrics (McCabe Cyclomatic V(G), Campbell/Sonar Cognitive Complexity, Tarjan SCC file & condensed package cycle detection, Robert C. Martin Ca/Ce/I SDP metrics, exact Prefix-Filtered Jaccard AST similarity, Ruby Prism/Ractor static state & post-construction mutation analysis, non-merge rename-tracked Git Jaccard+Lift co-change & Churn x Complexity hotspots, exact counts and order-statistic distributions) plus empirically proven domain rules — never arbitrary synthetic scores or grades",
+            "Currently deepest on Ruby/Rails (official Ruby Prism + cccc-rb + Rails Zeitwerk constant-reference graph + static state observation), with basic Tree-sitter support for TypeScript/TSX, JavaScript, Python, and Rust and room for deeper multi-language engines in the future",
             "JSON-by-default (ANSI-free structured output; --compact, --human, --format simple|jsonl|sarif)",
             "Context-window protection (--limit 20, --offset pagination, -C source context)",
             "HATEOAS next_actions with typed params on every response",
             "Fail-loudly tail summary with full log path",
             "Parallel Rayon parsing, content-hash --cache, mmm.toml auto-discovery, inline suppressions (mmm-ignore), and per-rule severity overrides",
-            "Retention gate (mmm verify --verify-cmd) enforcing test passage and exact metric/count non-regression against baseline",
+            "Retention gate (mmm verify --verify-cmd) enforcing test passage, config/suppression integrity, and bounded State > Coupling > Complexity > Code dominance against baseline",
             "Single-source schema and Agent SKILL.md generation"
         ],
         "supported_languages": langs,
@@ -654,8 +694,8 @@ pub fn generate_skill_markdown() -> String {
     let mut rules_table = String::new();
     for r in rule_catalog() {
         rules_table.push_str(&format!(
-            "| `{}` | `{}` | `{}` | {} |\n",
-            r.id, r.layer, r.default_severity, r.title
+            "| `{}` | `{}` | `{}` | `{}` | {} |\n",
+            r.id, r.layer, r.axis, r.default_severity, r.title
         ));
     }
 
@@ -703,13 +743,13 @@ description: Use the `mmm` CLI to detect and autonomously refactor Modular Mirag
    ```bash
    mmm verify . --verify-cmd "bundle exec rspec"
    ```
-   - `decision: "ACCEPT"` means tests pass and exact metric/finding deltas held or improved without Modular Mirage regression.
+   - `decision: "ACCEPT"` means tests pass, config/suppression integrity held, and exact `State > Coupling > Complexity > Code` bounded dominance held or improved without Modular Mirage regression.
    - `decision: "REJECT"` exits non-zero and prints a tail summary + full log path.
 
 ## Active Rules (Single Source of Truth)
 
-| Rule ID | Layer | Severity | Description |
-| :--- | :--- | :--- | :--- |
+| Rule ID | Layer | Axis | Severity | Description |
+| :--- | :--- | :--- | :--- | :--- |
 {rules_table}
 "#
     )

@@ -1,3 +1,4 @@
+use crate::analyzers::state::FileStateFacts;
 use serde::{Deserialize, Serialize};
 use std::collections::hash_map::DefaultHasher;
 use std::collections::HashMap;
@@ -215,6 +216,8 @@ pub struct UFile {
     pub mixin_imports: Vec<String>,
     /// True when the file defines one or more modules and no classes (e.g. Ruby concerns/mixins).
     pub is_module_only: bool,
+    /// Static state facts collected during language-specific AST traversal (currently Ruby Prism).
+    pub state_facts: FileStateFacts,
 }
 
 pub fn parse_file(rel_path: String, abs_path: String, lang: SourceLang, source: String) -> Result<UFile, String> {
@@ -275,6 +278,7 @@ pub fn parse_file(rel_path: String, abs_path: String, lang: SourceLang, source: 
         superclass_imports: Vec::new(),
         mixin_imports: Vec::new(),
         is_module_only: false,
+        state_facts: FileStateFacts::default(),
     })
 }
 

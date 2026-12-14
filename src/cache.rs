@@ -1,3 +1,4 @@
+use crate::analyzers::state::FileStateFacts;
 use crate::model::{Finding, FunctionMetrics};
 use crate::uast::{SourceLang, Suppression, UImport};
 use serde::{Deserialize, Serialize};
@@ -7,7 +8,7 @@ use std::fs;
 use std::hash::{Hash, Hasher};
 use std::path::Path;
 
-const CACHE_SCHEMA_VERSION: u32 = 6;
+const CACHE_SCHEMA_VERSION: u32 = 7;
 
 /// Lightweight cached summary of a single parsed file (inspired by `moznion/cccc --cache`).
 /// Keeps macro cross-file analysis accurate without re-running Tree-sitter on unchanged files.
@@ -49,6 +50,8 @@ pub struct CachedFileAnalysis {
     pub mixin_imports: Vec<String>,
     #[serde(default)]
     pub is_module_only: bool,
+    #[serde(default)]
+    pub state_facts: FileStateFacts,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]

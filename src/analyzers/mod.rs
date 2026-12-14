@@ -1,13 +1,14 @@
 pub mod macro_layer;
 pub mod meso;
 pub mod micro;
+pub mod state;
 
 use crate::cache::{hash_str, AnalysisCache, CachedFileAnalysis, CachedFunctionCloneInfo};
 use crate::config::MmmConfig;
 use crate::git::{collect_git_history, DiffScope};
 use crate::model::{
-    ContextLine, DiffSummary, Distribution, Finding, FunctionMetrics, FunctionMetricsSummary,
-    GraphMetricsSummary, Layer, Location, Severity, Summary,
+    Axis, ContextLine, DiffSummary, Distribution, Finding, FunctionMetrics, FunctionMetricsSummary,
+    GraphMetricsSummary, Layer, Location, Severity, StateMetricsSummary, Summary,
 };
 use crate::uast::{parse_file, SourceLang};
 use globset::{Glob, GlobSet, GlobSetBuilder};
@@ -147,6 +148,7 @@ fn build_parse_error_finding(uf: &crate::uast::UFile) -> Finding {
         id: format!("syntax-{}", uf.rel_path),
         rule_id: "parse-error".into(),
         layer: Layer::Syntax,
+        axis: Axis::Correctness,
         severity: Severity::Critical,
         message: format!(
             "Parser ({}) detected syntax errors in '{}' (lines {:?}); refusing to score as clean code.",
@@ -240,6 +242,7 @@ fn analyze_discovered_file(
         superclass_imports: uf.superclass_imports,
         mixin_imports: uf.mixin_imports,
         is_module_only: uf.is_module_only,
+        state_facts: uf.state_facts,
     })
 }
 
@@ -448,23 +451,48 @@ fn collect_per_file_rollup<'a>(
     }
 }
 
-fn tally_finding_buckets(
-    findings: &[Finding],
-) -> (
-    BTreeMap<String, usize>,
-    BTreeMap<String, usize>,
-    BTreeMap<String, usize>,
-) {
+pub fn compute_config_hash(cfg: &MmmConfig) -> u64 {
+    let payload = json!({
+        "languages": cfg.languages,
+        "exclude_languages": cfg.exclude_languages,
+        "exclude": cfg.exclude,
+        "include_tests": cfg.include_tests,
+        "isolated_boundaries": cfg.isolated_boundaries,
+        "thresholds": cfg.thresholds,
+        "rules": cfg.rules,
+    });
+    hash_str(&payload.to_string())
+}
+
+pub fn compute_config_hash_hex(cfg: &MmmConfig) -> String {
+    format!("{:016x}", compute_config_hash(cfg))
+}
+
+struct FindingTallies {
+    by_layer: BTreeMap<String, usize>,
+    by_axis: BTreeMap<String, usize>,
+    by_severity: BTreeMap<String, usize>,
+    by_rule: BTreeMap<String, usize>,
+}
+
+fn tally_finding_buckets(findings: &[Finding]) -> FindingTallies {
     let mut by_layer = BTreeMap::new();
+    let mut by_axis = BTreeMap::new();
     let mut by_severity = BTreeMap::new();
     let mut by_rule = BTreeMap::new();
     for f in findings {
         *by_layer.entry(f.layer.as_str().to_string()).or_insert(0) += 1;
+        *by_axis.entry(f.axis.as_str().to_string()).or_insert(0) += 1;
         let sev_key = format!("{:?}", f.severity).to_ascii_lowercase();
         *by_severity.entry(sev_key).or_insert(0) += 1;
         *by_rule.entry(f.rule_id.clone()).or_insert(0) += 1;
     }
-    (by_layer, by_severity, by_rule)
+    FindingTallies {
+        by_layer,
+        by_axis,
+        by_severity,
+        by_rule,
+    }
 }
 
 fn save_analysis_cache(cache_path: Option<&Path>, analyzed_files: &[CachedFileAnalysis]) {
@@ -493,8 +521,9 @@ fn build_analysis_summary(
     filtered_findings: &[Finding],
     function_metrics: FunctionMetricsSummary,
     graph_metrics: GraphMetricsSummary,
+    state_metrics: StateMetricsSummary,
 ) -> Summary {
-    let (by_layer, by_severity, by_rule) = tally_finding_buckets(filtered_findings);
+    let tallies = tally_finding_buckets(filtered_findings);
     let diff = counters
         .has_diff_scope
         .then(|| compute_diff_summary(all_findings));
@@ -514,11 +543,13 @@ fn build_analysis_summary(
         suppressed_findings: counters.suppressed_findings,
         cache_hits: counters.cache_hits,
         total_findings: filtered_findings.len(),
-        by_layer,
-        by_severity,
-        by_rule,
+        by_layer: tallies.by_layer,
+        by_axis: tallies.by_axis,
+        by_severity: tallies.by_severity,
+        by_rule: tallies.by_rule,
         function_metrics,
         graph_metrics,
+        state_metrics,
         diff,
         status,
     }
@@ -532,7 +563,7 @@ pub fn run_analysis(target: &Path, opts: &AnalysisOptions) -> Result<AnalysisRes
     let (discovered, file_sources) =
         discover_source_files(&canonical, opts, &allowed_langs, &exclude_globs)?;
 
-    let config_hash = hash_str(&serde_json::to_string(&opts.config.thresholds).unwrap_or_default());
+    let config_hash = compute_config_hash(&opts.config);
     let prev_cache = opts
         .cache_path
         .as_deref()
@@ -562,6 +593,9 @@ pub fn run_analysis(target: &Path, opts: &AnalysisOptions) -> Result<AnalysisRes
         &inheritance,
     );
     rollup.raw_findings.extend(macro_out.findings);
+
+    let state_out = state::analyze_state(&analyzed_files);
+    rollup.raw_findings.extend(state_out.findings);
 
     let (mut all_findings, suppressed_findings) =
         apply_suppressions_and_overrides(rollup.raw_findings, &rollup.supp_by_file, &opts.config);
@@ -605,6 +639,7 @@ pub fn run_analysis(target: &Path, opts: &AnalysisOptions) -> Result<AnalysisRes
         &filtered_findings,
         function_metrics,
         graph_metrics,
+        state_out.summary,
     );
 
     Ok(AnalysisResult {
@@ -684,6 +719,8 @@ fn primary_metric_sort_key(f: &Finding) -> f64 {
         "branch_count",
         "effective_lines",
         "cluster_size",
+        "cross_method_flow_fields",
+        "write_sites",
         "recent_commits",
         "count",
     ] {
@@ -757,11 +794,13 @@ fn compute_graph_metrics(
 fn compute_function_metrics_summary(metrics: &[FunctionMetrics]) -> FunctionMetricsSummary {
     let mut cog: Vec<usize> = metrics.iter().map(|m| m.cognitive).collect();
     let mut cyc: Vec<usize> = metrics.iter().map(|m| m.cyclomatic).collect();
+    let cyclomatic_branch_sum: usize = metrics.iter().map(|m| m.cyclomatic.saturating_sub(1)).sum();
     let mut nest: Vec<usize> = metrics.iter().map(|m| m.max_nesting).collect();
     let mut lines: Vec<usize> = metrics.iter().map(|m| m.effective_lines).collect();
     FunctionMetricsSummary {
         cognitive_complexity: compute_distribution(&mut cog),
         cyclomatic_complexity: compute_distribution(&mut cyc),
+        cyclomatic_branch_sum,
         nesting_depth: compute_distribution(&mut nest),
         effective_lines: compute_distribution(&mut lines),
     }

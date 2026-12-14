@@ -1,5 +1,5 @@
 use crate::config::ThresholdConfig;
-use crate::model::{Finding, FunctionMetrics, Layer, Location, Severity};
+use crate::model::{Axis, Finding, FunctionMetrics, Layer, Location, Severity};
 use crate::uast::{UFile, UFunction, UKind, UNode};
 use serde_json::json;
 use std::collections::BTreeMap;
@@ -40,6 +40,7 @@ fn build_cognitive_finding(
         id: format!("micro-{}-{}", file.rel_path, seq),
         rule_id: "cognitive-complexity".into(),
         layer: Layer::Micro,
+        axis: Axis::Complexity,
         severity,
         message: format!(
             "Function '{}' has cognitive complexity {} (threshold {}, cyclomatic {}).",
@@ -83,6 +84,7 @@ fn build_cyclomatic_finding(
         id: format!("micro-{}-{}", file.rel_path, seq),
         rule_id: "cyclomatic-complexity".into(),
         layer: Layer::Micro,
+        axis: Axis::Complexity,
         severity,
         message: format!(
             "Function '{}' has McCabe cyclomatic complexity {} (threshold {}).",
@@ -336,6 +338,7 @@ fn detect_complex_boolean_conditions(
                 id: format!("micro-{}-{}", file.rel_path, *seq),
                 rule_id: "complex-boolean-condition".into(),
                 layer: Layer::Micro,
+                axis: Axis::Complexity,
                 severity: Severity::Warning,
                 message: format!(
                     "Complex boolean condition in '{}' (&&:{}, ||:{}, negations:{}).",

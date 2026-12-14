@@ -4,26 +4,26 @@ This document captures the current state, key design decisions, and prioritized 
 
 ---
 
-## 1. Current State (v0.1.0)
+## 1. Current State (v0.2.0)
 
 - **Core Architecture**: Single-binary Rust CLI (`mmm-cli` crate, `mmm` binary, `mmm` library).
   - **Ruby (first-class)**: 2-pass official **Ruby Prism** (`ruby-prism` 2.x) + [`cccc-rb`](https://github.com/moznion/cccc) (`cccc-core`) integration.
     - Pass 1 delegates Cognitive Complexity, McCabe Cyclomatic Complexity, and Ruby 4.0 syntax diagnostics to `cccc_rb::analyze_source` (100% parity with `cccc`).
-    - Pass 2 walks `ruby_prism::parse` via `Visit` to build `mmm`'s UAST, extract comments / `# mmm-ignore` suppressions, compute normalized AST clone fingerprints, and build a **Rails Zeitwerk constant-reference dependency graph**.
+    - Pass 2 walks `ruby_prism::parse` via `Visit` to build `mmm`'s UAST, extract comments / `# mmm-ignore` suppressions, compute normalized AST clone fingerprints, collect exact Ruby state facts (`FileStateFacts`), and build a **Rails Zeitwerk constant-reference dependency graph**.
   - **TS / TSX / JS / Python / Rust**: Tree-sitter grammars normalized into the same UAST.
-- **Diagnostic Layers**:
-  - **Micro**: Cognitive & Cyclomatic complexity, Atoms of Confusion (`nested-ternary`, `assignment-in-condition` with RuboCop-style parenthesized Ruby allowance and block/closure scoping, `complex-boolean-condition` with unparenthesized mixed-precedence detection and block scoping, `omitted-braces`, `ruby-precedence-logic`), `deep-nesting`, `cryptic-identifier`.
-  - **Meso**: `long-method` (excludes zero-control-flow declarative data tables, heredocs, and single-expression schema maps), `too-many-branches`, `ai-slop-stub` (respects idiomatic Ruby abstract base classes/concerns via both local and cross-file inheritance analysis, conditional/early-return guards, and exact `NotImplementedError` matching).
-  - **Macro (Modular Mirage)**: Union-Find clustered `cross-file-duplicate-ast` with exact Prefix-Filtered shingle inverted indexing (Bayardo et al. WWW 2007; local variables α-renamed, call/constant/symbol tokens preserved, `--boundary` / `isolated_boundaries` respected), Rails layer-aware `dependency-cycle` via Tarjan's Strongly Connected Components ($O(V + E)$, detects all cycles of length $\ge 2$, excludes parent/child namespace pairs, downgrades model-only SCCs to `info`, keeps cross-layer SCCs at `error` with explicit `cross_layer_edges`), `unstable-dependency` (SDP $I = \frac{C_e}{C_a + C_e}$; respects Ruby concerns/mixins, parent/child namespaces, STI subclasses, and `config/` bootstrap), `scattered-functionality` (skips ActiveRecord/ORM/ActiveYaml entities and polymorphic subclasses), and `git-cochange-coupling` / `git-short-term-churn` (250-commit window, automatically ignoring `impl + spec` pairs).
+- **3 Diagnostic Layers (14 core rules) + Orthogonal 4-Axis Model (`State > Coupling > Complexity > Code`)**:
+  - **Micro**: Cognitive & Cyclomatic complexity (`cccc-rb` parity for Ruby), `complex-boolean-condition` (plus exact nesting depth distribution).
+  - **Meso**: `long-method` (excludes declarative data tables/heredocs), `too-many-branches`, `ai-slop-stub` (AST-only, respects idiomatic Ruby abstract `base.rb` / inherited `raise NotImplementedError`), and Ruby Prism `mutable-instance-state` (post-construction `@ivar` writes & receiver mutations with cross-method flow, memoization/accumulator/view-layer exemptions).
+  - **Macro (Modular Mirage & Shared State)**: Ruby Prism `shared-mutable-state` (Ractor-shareability grounded `$global`, `@@cvar`, class `@ivar`, `Thread.current[]=`, `ENV[]=`, mutable constants, `cattr_*/mattr_*` & unfrozen `class_attribute` defaults; `Mutex#synchronize` downgraded to `info`), Union-Find clustered `cross-file-duplicate-ast` (exact Prefix-Filtered Jaccard, `--boundary` / `isolated_boundaries`), Tarjan SCC `dependency-cycle` (file & condensed package cycles), `unstable-dependency` (SDP $I = \frac{C_e}{C_a + C_e}$), and non-merge rename-tracked `git-cochange-coupling` (Jaccard + Lift) / `git-short-term-churn` (500-commit window).
 - **Agent-First CLI & Tooling**:
-  - JSON default (`--compact`, `--human`, `--format simple|jsonl|sarif`), `--limit`/`--offset`, `-C <lines>`, `--diff [BASE]` (`summary.diff`), `--fail-on <severity>` gate, grounded `summary.function_metrics` distributions (`sum`/`mean`/`median`/`p90`/`p95`/`max` for Cognitive, Cyclomatic, nesting depth, effective lines) & `summary.graph_metrics` (`internal_edges`, `dependency_cycles`, `cross_layer_cycles`, `sdp_violations`, `clone_clusters`, `cloned_functions`, `cochange_pairs`), HATEOAS `next_actions`, `mmm schema`, `mmm skill`. Zero arbitrary synthetic scores or letter grades.
+  - JSON default (`--compact`, `--human`, `--format simple|jsonl|sarif`), `--limit`/`--offset`, `-C <lines>`, `--diff [BASE]` (`summary.diff`), `--fail-on <severity>` gate, grounded `summary.function_metrics` distributions (`sum`/`mean`/`median`/`p90`/`p95`/`max` + `cyclomatic_branch_sum`), `summary.graph_metrics`, `summary.state_metrics` (with `rails.persistence_callback_registrations`), `summary.by_axis`, HATEOAS `next_actions`, `mmm schema`, `mmm skill`. Zero arbitrary synthetic scores or letter grades.
   - Read-only `mmm check` (never creates `.mmm/` inside target repos).
-  - `mmm snapshot` + `mmm verify --verify-cmd` retention gate (rejects failing tests, syntax errors, and regressions using exact metric/count deltas).
-  - Rayon parallelism (`-j`) + content-hash cache (`--cache`, schema v4), auto-discovered `mmm.toml` / `.mmm.toml`, `ast-grep`-style `[[custom_rules]]`, `[rules]` severity overrides, inline `# mmm-ignore`.
+  - `mmm snapshot` (baseline schema v2) + `mmm verify --verify-cmd` bounded Pareto dominance retention gate (`State > Coupling > Complexity > Code`) with anti-gaming integrity checks (`config_hash`, `suppressed_findings <= baseline`, multiset fingerprint diff, exit `1` on corrupt baseline, graceful v0.1.0 baseline compatibility).
+  - Rayon parallelism (`-j`) + content-hash cache (`--cache`, schema v7), auto-discovered `mmm.toml` / `.mmm.toml`, `[rules]` severity overrides, inline `# mmm-ignore`.
 - **CI / Release Automation**:
   - `.github/workflows/ci.yml`: Runs `cargo clippy --all-targets -- -D warnings`, `cargo test --locked`, and `cargo build --release --locked` on Ubuntu + macOS.
   - `.github/workflows/release.yml`: Tag push (`v*`) builds and publishes prebuilt archives (`aarch64-apple-darwin`, `x86_64-unknown-linux-gnu`, `aarch64-unknown-linux-gnu`) + `SHA256SUMS.txt` to GitHub Releases.
-- **Test Status**: 12/12 integration tests passing in `tests/integration.rs` with zero compiler and clippy warnings.
+- **Test Status**: 16/16 integration tests passing in `tests/integration.rs` with zero compiler and clippy warnings.
 
 ---
 

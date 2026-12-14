@@ -1,5 +1,5 @@
 use crate::config::ThresholdConfig;
-use crate::model::{Finding, Layer, Location, Severity};
+use crate::model::{Axis, Finding, Layer, Location, Severity};
 use crate::uast::{UFile, UKind, UNode};
 use serde_json::json;
 use std::collections::BTreeMap;
@@ -22,6 +22,7 @@ fn build_long_method_finding(
         id: format!("meso-{}-{}", file.rel_path, seq),
         rule_id: "long-method".into(),
         layer: Layer::Meso,
+        axis: Axis::Code,
         severity: sev,
         message: format!(
             "Long Method: '{}' spans {} effective lines (threshold {}).",
@@ -63,6 +64,7 @@ fn build_too_many_branches_finding(
         id: format!("meso-{}-{}", file.rel_path, seq),
         rule_id: "too-many-branches".into(),
         layer: Layer::Meso,
+        axis: Axis::Complexity,
         severity: sev,
         message: format!(
             "Too Many Branches: '{}' contains {} branching paths (threshold {}).",
@@ -395,6 +397,7 @@ fn push_stub(
         id: format!("meso-{}-{}", file.rel_path, *seq),
         rule_id: "ai-slop-stub".into(),
         layer: Layer::Meso,
+        axis: Axis::Correctness,
         severity: Severity::Error,
         message: format!(
             "Unimplemented stub ({}) inside '{}' at line {}.",

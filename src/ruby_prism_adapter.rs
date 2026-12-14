@@ -89,6 +89,8 @@ pub fn parse_ruby_with_prism_and_cccc(
 
     let mut builder = PrismUastBuilder::new(&source, &line_starts);
     builder.visit(&result.node());
+    let state_facts =
+        crate::analyzers::state::collect_ruby_state_facts(&result.node(), &source, &line_starts);
     drop(result);
 
     let line_count = source.lines().count().max(1);
@@ -137,6 +139,7 @@ pub fn parse_ruby_with_prism_and_cccc(
         superclass_imports,
         mixin_imports,
         is_module_only,
+        state_facts,
     })
 }
 

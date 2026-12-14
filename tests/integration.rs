@@ -227,13 +227,17 @@ fn schema_and_skill_generation_stay_in_sync() {
     let sv: serde_json::Value = serde_json::from_slice(&schema_out.stdout).unwrap();
     assert_eq!(sv["tool"], "mmm");
     let rules = sv["rules"].as_array().unwrap();
-    assert_eq!(rules.len(), 12);
+    assert_eq!(rules.len(), 14);
+    assert!(rules.iter().any(|r| r["id"] == "mutable-instance-state" && r["axis"] == "state"));
+    assert!(rules.iter().any(|r| r["id"] == "shared-mutable-state" && r["axis"] == "state"));
 
     let skill_out = run_mmm(&["skill"]);
     assert!(skill_out.status.success());
     let skill_md = String::from_utf8_lossy(&skill_out.stdout);
     assert!(skill_md.contains("mmm verify"));
     assert!(skill_md.contains("cross-file-duplicate-ast"));
+    assert!(skill_md.contains("mutable-instance-state"));
+    assert!(skill_md.contains("shared-mutable-state"));
 }
 
 #[test]
@@ -1217,6 +1221,387 @@ fn condensed_package_graph_reports_martin_metrics_and_package_cycles_with_sample
     assert!(htxt.contains("Package-Level Dependency Cycles"));
     assert!(htxt.contains("app/models/order.rb -> app/jobs/sync_job.rb"));
 }
+
+#[test]
+fn ruby_state_analysis_detects_instance_and_shared_state_with_idiom_exemptions() {
+    let dir = TempDir::new().unwrap();
+    let root = dir.path();
+    fs::create_dir_all(root.join("app/models")).unwrap();
+    fs::create_dir_all(root.join("app/controllers")).unwrap();
+    fs::create_dir_all(root.join("lib")).unwrap();
+
+    // 1. Stateful service with cross-method ivars + receiver mutation
+    fs::write(
+        root.join("app/models/agent_runner.rb"),
+        r#"class AgentRunner
+  attr_reader :status
+
+  def initialize(input)
+    @input = input
+    @items = []
+  end
+
+  def call
+    @status = :running
+    @items << @input
+    finalize
+  end
+
+  def finalize
+    @status = :done
+    @items.size
+  end
+end
+"#,
+    )
+    .unwrap();
+
+    // 2. Idiomatic exemptions: ||= memo, defined?(@x) memo, init-only helper, integer accumulator
+    fs::write(
+        root.join("app/models/clean_batch.rb"),
+        r#"class CleanBatch
+  def initialize(rows)
+    @rows = rows
+    @processed_count = 0
+    setup_defaults
+  end
+
+  def run
+    @rows.each do |_r|
+      @processed_count += 1
+    end
+    @processed_count
+  end
+
+  def cached_flag?
+    return @cached_flag if defined?(@cached_flag)
+    @cached_flag = false
+  end
+
+  def helper_client
+    @helper_client ||= Object.new
+  end
+
+  private
+
+  def setup_defaults
+    @mode = :batch
+  end
+end
+"#,
+    )
+    .unwrap();
+
+    // 3. View layer (controller) should not trigger mutable-instance-state
+    fs::write(
+        root.join("app/controllers/items_controller.rb"),
+        r#"class ItemsController
+  def show
+    @item = :a
+    @meta = :b
+    render_item
+  end
+
+  def render_item
+    [@item, @meta]
+  end
+end
+"#,
+    )
+    .unwrap();
+
+    // 4. Shared mutable state + synchronized mutex downgrade + mutable constant + File.delete non-FP
+    fs::write(
+        root.join("lib/runtime_state.rb"),
+        r#"class RuntimeState
+  CACHE = {}
+
+  def self.record(key, val)
+    $GLOBAL_LOG = key
+    Thread.current[:req] = key
+    CACHE[key] = val
+    File.delete("/tmp/nonexistent") if false
+  end
+
+  def self.throttle!
+    @mutex ||= Mutex.new
+    @mutex.synchronize do
+      @last_tick = Time.now
+    end
+  end
+end
+"#,
+    )
+    .unwrap();
+
+    // 5. Rails model with persistence callbacks (multi-symbol counts as 2)
+    fs::write(
+        root.join("app/models/order.rb"),
+        r#"class Order < ApplicationRecord
+  before_validation :normalize_code
+  after_create :sync_ledger, :notify_user
+  after_commit :enqueue_job, on: :create
+end
+"#,
+    )
+    .unwrap();
+
+    // Cold run with --cache
+    let cold = run_mmm(&[
+        "check",
+        root.to_str().unwrap(),
+        "--no-git",
+        "--lang",
+        "ruby",
+        "--cache",
+        "--limit",
+        "100",
+    ]);
+    assert!(cold.status.success(), "stderr: {}", String::from_utf8_lossy(&cold.stderr));
+    let v: serde_json::Value = serde_json::from_slice(&cold.stdout).unwrap();
+    let sm = &v["summary"]["state_metrics"];
+
+    assert_eq!(sm["applicable"], true);
+    assert_eq!(sm["measured_files"], 5);
+    assert_eq!(sm["accumulator_fields"], 1);
+    assert_eq!(sm["rails"]["persistence_callback_registrations"], 3);
+
+    let findings = v["findings"].as_array().unwrap();
+    // AgentRunner must be flagged as mutable-instance-state (info, meso, state axis)
+    let inst_hits: Vec<&serde_json::Value> = findings
+        .iter()
+        .filter(|f| f["rule_id"] == "mutable-instance-state")
+        .collect();
+    assert_eq!(inst_hits.len(), 1, "unexpected instance hits: {inst_hits:#?}");
+    assert_eq!(inst_hits[0]["location"]["file"], "app/models/agent_runner.rb");
+    assert_eq!(inst_hits[0]["layer"], "meso");
+    assert_eq!(inst_hits[0]["axis"], "state");
+    assert_eq!(inst_hits[0]["severity"], "info");
+    assert!(inst_hits[0]["metrics"]["receiver_mutation_fields"].as_u64().unwrap() >= 1);
+
+    // Shared mutable state checks
+    let shared_hits: Vec<&serde_json::Value> = findings
+        .iter()
+        .filter(|f| f["rule_id"] == "shared-mutable-state")
+        .collect();
+    assert!(shared_hits.iter().any(|f| f["metrics"]["slot"] == "$GLOBAL_LOG" && f["severity"] == "warning"));
+    assert!(shared_hits.iter().any(|f| f["metrics"]["slot"] == "Thread.current" && f["severity"] == "warning"));
+    assert!(shared_hits.iter().any(|f| f["metrics"]["slot"] == "CACHE" && f["severity"] == "warning"));
+    assert!(shared_hits.iter().any(|f| f["metrics"]["slot"] == "@last_tick" && f["severity"] == "info" && f["metrics"]["synchronized"] == true));
+    // File.delete must NOT be flagged as mutable_constant
+    assert!(!shared_hits.iter().any(|f| f["metrics"]["slot"] == "File"));
+
+    // Warm cache run must produce identical state_metrics and finding count
+    let warm = run_mmm(&[
+        "check",
+        root.to_str().unwrap(),
+        "--no-git",
+        "--lang",
+        "ruby",
+        "--cache",
+        "--limit",
+        "100",
+    ]);
+    assert!(warm.status.success());
+    let wv: serde_json::Value = serde_json::from_slice(&warm.stdout).unwrap();
+    assert!(wv["summary"]["cache_hits"].as_u64().unwrap() >= 5);
+    assert_eq!(wv["summary"]["state_metrics"], v["summary"]["state_metrics"]);
+    assert_eq!(wv["summary"]["by_axis"], v["summary"]["by_axis"]);
+}
+
+#[test]
+fn verify_dominance_gate_rewards_state_reduction_and_blocks_gaming() {
+    let dir = TempDir::new().unwrap();
+    let root = dir.path();
+    fs::create_dir_all(root.join("app/models")).unwrap();
+
+    let stateful_rb = r#"class Processor
+  def initialize(items)
+    @items = items
+  end
+
+  def call
+    @total = 0
+    @errors = []
+    @items.each { |x| process_item(x) }
+    [@total, @errors]
+  end
+
+  private
+
+  def process_item(x)
+    if x > 0
+      @total = @total + x
+    else
+      @errors << x
+    end
+  end
+end
+"#;
+    fs::write(root.join("app/models/processor.rb"), stateful_rb).unwrap();
+
+    // Save v2 baseline
+    let snap = run_mmm(&["snapshot", root.to_str().unwrap(), "--no-git"]);
+    assert!(snap.status.success());
+
+    // 1. Legitimate stateless refactor (removes @total/@errors ivars, adds a few lines with Data.define)
+    //    -> MUST ACCEPT under `traded:state->complexity,code`!
+    fs::write(
+        root.join("app/models/processor.rb"),
+        r#"class Processor
+  Result = Data.define(:total, :errors)
+
+  def initialize(items)
+    @items = items
+  end
+
+  def call
+    total = 0
+    errors = []
+    @items.each do |x|
+      if x > 0
+        total += x
+      else
+        errors << x
+      end
+    end
+    res = Result.new(total: total, errors: errors)
+    [res.total, res.errors]
+  end
+end
+"#,
+    )
+    .unwrap();
+
+    let trade_ok = run_mmm(&[
+        "verify",
+        root.to_str().unwrap(),
+        "--no-git",
+        "--verify-cmd",
+        "true",
+    ]);
+    assert!(
+        trade_ok.status.success(),
+        "expected ACCEPT for stateless refactor, stdout={}",
+        String::from_utf8_lossy(&trade_ok.stdout)
+    );
+    let tv: serde_json::Value = serde_json::from_slice(&trade_ok.stdout).unwrap();
+    assert_eq!(tv["decision"], "ACCEPT");
+    assert!(
+        matches!(
+            tv["decision_rule"].as_str(),
+            Some("pareto") | Some("traded:state->complexity,code")
+        ),
+        "unexpected decision_rule: {:?}",
+        tv["decision_rule"]
+    );
+    assert!(tv["delta"]["axes"]["state"]["cross_method_flow_fields"].as_i64().unwrap() < 0);
+
+    // 2. Gaming vector A: move instance ivars to $global -> Pareto State check MUST REJECT!
+    fs::write(
+        root.join("app/models/processor.rb"),
+        r#"class Processor
+  def initialize(items)
+    @items = items
+  end
+
+  def call
+    $GLOBAL_TOTAL = 0
+    @items.each { |x| $GLOBAL_TOTAL += x }
+    $GLOBAL_TOTAL
+  end
+end
+"#,
+    )
+    .unwrap();
+    let global_rej = run_mmm(&[
+        "verify",
+        root.to_str().unwrap(),
+        "--no-git",
+        "--verify-cmd",
+        "true",
+    ]);
+    assert_eq!(global_rej.status.code(), Some(2));
+    let gv: serde_json::Value = serde_json::from_slice(&global_rej.stdout).unwrap();
+    assert_eq!(gv["decision"], "REJECT");
+    assert_eq!(gv["decision_rule"], "rejected:state_regression");
+
+    // 3. Gaming vector B: add `# mmm-ignore` -> integrity check MUST REJECT!
+    fs::write(
+        root.join("app/models/processor.rb"),
+        format!("# mmm-ignore: mutable-instance-state\n{stateful_rb}"),
+    )
+    .unwrap();
+    let supp_rej = run_mmm(&[
+        "verify",
+        root.to_str().unwrap(),
+        "--no-git",
+        "--verify-cmd",
+        "true",
+    ]);
+    assert_eq!(supp_rej.status.code(), Some(2));
+    let sv: serde_json::Value = serde_json::from_slice(&supp_rej.stdout).unwrap();
+    assert_eq!(sv["decision"], "REJECT");
+    assert_eq!(sv["decision_rule"], "rejected:integrity");
+
+    // 4. Gaming vector C: edit mmm.toml to exclude files -> config_hash mismatch MUST REJECT!
+    fs::write(root.join("app/models/processor.rb"), stateful_rb).unwrap();
+    fs::write(root.join("mmm.toml"), "exclude = [\"app/models/**\"]\n").unwrap();
+    let cfg_rej = run_mmm(&[
+        "verify",
+        root.to_str().unwrap(),
+        "--no-git",
+        "--verify-cmd",
+        "true",
+    ]);
+    assert_eq!(cfg_rej.status.code(), Some(2));
+    let cv: serde_json::Value = serde_json::from_slice(&cfg_rej.stdout).unwrap();
+    assert_eq!(cv["decision"], "REJECT");
+    assert_eq!(cv["decision_rule"], "rejected:integrity");
+    let _ = fs::remove_file(root.join("mmm.toml"));
+
+    // 5. Corrupt baseline JSON -> MUST exit 1 (never silently ACCEPT as missing baseline)
+    let corrupt_path = root.join("corrupt_baseline.json");
+    fs::write(&corrupt_path, "{ not valid json").unwrap();
+    let corrupt_res = run_mmm(&[
+        "verify",
+        root.to_str().unwrap(),
+        "--no-git",
+        "--baseline",
+        corrupt_path.to_str().unwrap(),
+        "--verify-cmd",
+        "true",
+    ]);
+    assert_eq!(corrupt_res.status.code(), Some(1));
+
+    // 6. Legacy v0.1.0 baseline JSON (no state_metrics field) -> State axis is null/unknown, no false reject
+    let legacy_path = root.join("legacy_baseline.json");
+    let current_snap_txt = fs::read_to_string(root.join(".mmm/baseline.json")).unwrap();
+    let mut legacy_val: serde_json::Value = serde_json::from_str(&current_snap_txt).unwrap();
+    legacy_val.as_object_mut().unwrap().remove("state_metrics");
+    legacy_val.as_object_mut().unwrap().remove("schema_version");
+    legacy_val.as_object_mut().unwrap().remove("config_hash");
+    legacy_val.as_object_mut().unwrap().remove("rule_catalog_hash");
+    fs::write(&legacy_path, serde_json::to_string_pretty(&legacy_val).unwrap()).unwrap();
+    let legacy_res = run_mmm(&[
+        "verify",
+        root.to_str().unwrap(),
+        "--no-git",
+        "--baseline",
+        legacy_path.to_str().unwrap(),
+        "--verify-cmd",
+        "true",
+    ]);
+    assert!(
+        legacy_res.status.success(),
+        "legacy baseline should be accepted gracefully, stdout={}",
+        String::from_utf8_lossy(&legacy_res.stdout)
+    );
+    let lv: serde_json::Value = serde_json::from_slice(&legacy_res.stdout).unwrap();
+    assert_eq!(lv["decision"], "ACCEPT");
+    assert!(lv["delta"]["axes"]["state"].is_null());
+}
+
 
 
 

@@ -1,6 +1,44 @@
 use serde::{Deserialize, Serialize};
 use std::collections::BTreeMap;
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash, Serialize, Deserialize, Default)]
+#[serde(rename_all = "snake_case")]
+pub enum Axis {
+    State,
+    Coupling,
+    #[default]
+    Complexity,
+    Code,
+    Correctness,
+}
+
+impl Axis {
+    pub fn as_str(&self) -> &'static str {
+        match self {
+            Axis::State => "state",
+            Axis::Coupling => "coupling",
+            Axis::Complexity => "complexity",
+            Axis::Code => "code",
+            Axis::Correctness => "correctness",
+        }
+    }
+}
+
+pub fn rule_axis(rule_id: &str) -> Axis {
+    match rule_id {
+        "mutable-instance-state" | "shared-mutable-state" => Axis::State,
+        "dependency-cycle" | "unstable-dependency" | "git-cochange-coupling" => Axis::Coupling,
+        "cognitive-complexity"
+        | "cyclomatic-complexity"
+        | "complex-boolean-condition"
+        | "too-many-branches"
+        | "git-short-term-churn" => Axis::Complexity,
+        "long-method" | "cross-file-duplicate-ast" => Axis::Code,
+        "parse-error" | "ai-slop-stub" => Axis::Correctness,
+        _ => Axis::Complexity,
+    }
+}
+
 #[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
 pub enum Layer {
@@ -79,6 +117,8 @@ pub struct Finding {
     pub id: String,
     pub rule_id: String,
     pub layer: Layer,
+    #[serde(default)]
+    pub axis: Axis,
     pub severity: Severity,
     pub message: String,
     pub fix_hint: String,
@@ -125,8 +165,34 @@ pub struct Distribution {
 pub struct FunctionMetricsSummary {
     pub cognitive_complexity: Distribution,
     pub cyclomatic_complexity: Distribution,
+    /// Sum of `max(V(G) - 1, 0)` across functions so pure helper extraction does not penalize branching totals.
+    #[serde(default)]
+    pub cyclomatic_branch_sum: usize,
     pub nesting_depth: Distribution,
     pub effective_lines: Distribution,
+}
+
+#[derive(Debug, Clone, Default, Serialize, Deserialize, PartialEq, Eq)]
+pub struct RailsStateMetrics {
+    pub persistence_callback_registrations: usize,
+}
+
+/// Exact static state observation counts (zero heuristic weighting).
+/// Distinguishes "measured and zero" (`applicable: true`) from "not measured for this language" (`applicable: false`).
+#[derive(Debug, Clone, Default, Serialize, Deserialize, PartialEq, Eq)]
+pub struct StateMetricsSummary {
+    pub applicable: bool,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub measured_languages: Vec<String>,
+    pub measured_files: usize,
+    pub shared_write_sites: usize,
+    pub class_level_write_sites: usize,
+    pub post_construction_mutation_sites: usize,
+    pub cross_method_flow_fields: usize,
+    pub stateful_classes: usize,
+    pub accumulator_fields: usize,
+    #[serde(default)]
+    pub rails: RailsStateMetrics,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -208,10 +274,14 @@ pub struct Summary {
     pub cache_hits: usize,
     pub total_findings: usize,
     pub by_layer: BTreeMap<String, usize>,
+    #[serde(default)]
+    pub by_axis: BTreeMap<String, usize>,
     pub by_severity: BTreeMap<String, usize>,
     pub by_rule: BTreeMap<String, usize>,
     pub function_metrics: FunctionMetricsSummary,
     pub graph_metrics: GraphMetricsSummary,
+    #[serde(default)]
+    pub state_metrics: StateMetricsSummary,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub diff: Option<DiffSummary>,
     pub status: String,
@@ -266,16 +336,75 @@ pub struct CheckReport {
     pub log_path: Option<String>,
 }
 
+pub const BASELINE_SCHEMA_VERSION: u32 = 2;
+
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct BaselineSnapshot {
+    #[serde(default)]
+    pub schema_version: u32,
     pub created_at_epoch_s: u64,
     pub target: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub config_hash: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub rule_catalog_hash: Option<String>,
+    #[serde(default)]
+    pub files_analyzed: usize,
+    #[serde(default)]
+    pub suppressed_findings: usize,
     pub total_findings: usize,
     pub by_layer: BTreeMap<String, usize>,
+    #[serde(default)]
+    pub by_axis: BTreeMap<String, usize>,
     pub by_severity: BTreeMap<String, usize>,
     pub function_metrics: FunctionMetricsSummary,
     pub graph_metrics: GraphMetricsSummary,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub state_metrics: Option<StateMetricsSummary>,
     pub finding_fingerprints: Vec<String>,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct StateAxisDelta {
+    pub shared_write_sites: isize,
+    pub class_level_write_sites: isize,
+    pub post_construction_mutation_sites: isize,
+    pub cross_method_flow_fields: isize,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct CouplingAxisDelta {
+    pub cross_layer_cycles: isize,
+    pub dependency_cycles: isize,
+    pub package_cycles_count: isize,
+    pub sdp_violations: isize,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct ComplexityAxisDelta {
+    pub complexity_findings: isize,
+    pub cognitive_max: isize,
+    pub cyclomatic_max: isize,
+    pub cognitive_sum: isize,
+    pub cyclomatic_branch_sum: isize,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct CodeAxisDelta {
+    pub clone_clusters: isize,
+    pub cloned_functions: isize,
+    pub effective_lines_sum: isize,
+    pub code_findings: isize,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct AxisDeltas {
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub state: Option<StateAxisDelta>,
+    pub coupling: CouplingAxisDelta,
+    pub complexity: ComplexityAxisDelta,
+    pub code: CodeAxisDelta,
+    pub suppressed_findings: isize,
 }
 
 /// Exact deltas between current analysis and baseline snapshot (no heuristic weights).
@@ -295,6 +424,8 @@ pub struct MetricDelta {
     pub sdp_violations: isize,
     pub clone_clusters: isize,
     pub cloned_functions: isize,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub axes: Option<AxisDeltas>,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -312,6 +443,8 @@ pub struct VerifyReport {
     pub tool: String,
     pub version: String,
     pub decision: String, // "ACCEPT" | "REJECT"
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub decision_rule: Option<String>,
     pub reasons: Vec<String>,
     pub modular_mirage_regression_detected: bool,
     pub test_gate: VerifyCommandResult,
@@ -329,10 +462,24 @@ pub struct VerifyReport {
 pub struct RuleMeta {
     pub id: &'static str,
     pub layer: &'static str,
+    pub axis: &'static str,
     pub default_severity: &'static str,
     pub title: &'static str,
     pub evidence: &'static str,
     pub default_fix: &'static str,
+}
+
+pub fn rule_catalog_hash_hex() -> String {
+    use std::collections::hash_map::DefaultHasher;
+    use std::hash::{Hash, Hasher};
+    let mut h = DefaultHasher::new();
+    for r in rule_catalog() {
+        r.id.hash(&mut h);
+        r.layer.hash(&mut h);
+        r.axis.hash(&mut h);
+        r.default_severity.hash(&mut h);
+    }
+    format!("{:016x}", h.finish())
 }
 
 pub fn rule_catalog() -> Vec<RuleMeta> {
@@ -340,6 +487,7 @@ pub fn rule_catalog() -> Vec<RuleMeta> {
         RuleMeta {
             id: "parse-error",
             layer: "syntax",
+            axis: "correctness",
             default_severity: "critical",
             title: "Syntax error detected by parser (Ruby Prism / Tree-sitter)",
             evidence: "Broken syntax must never be scored as zero-complexity clean code.",
@@ -348,6 +496,7 @@ pub fn rule_catalog() -> Vec<RuleMeta> {
         RuleMeta {
             id: "cognitive-complexity",
             layer: "micro",
+            axis: "complexity",
             default_severity: "warning",
             title: "Elevated function cognitive complexity (Campbell / SonarSource; delegated to cccc-rb for Ruby)",
             evidence: "Nesting-weighted flow breaks with logical-run folding correlate with review time and comprehension difficulty.",
@@ -356,6 +505,7 @@ pub fn rule_catalog() -> Vec<RuleMeta> {
         RuleMeta {
             id: "cyclomatic-complexity",
             layer: "micro",
+            axis: "complexity",
             default_severity: "warning",
             title: "Elevated McCabe cyclomatic complexity V(G) (delegated to cccc-rb for Ruby)",
             evidence: "McCabe (IEEE TSE 1976): high independent path count increases test cases required and branch oversight risk.",
@@ -364,6 +514,7 @@ pub fn rule_catalog() -> Vec<RuleMeta> {
         RuleMeta {
             id: "complex-boolean-condition",
             layer: "micro",
+            axis: "complexity",
             default_severity: "warning",
             title: "Complex or mixed-precedence boolean condition",
             evidence: "Gopstein et al. (ESEC/FSE 2017): mixed &&/|| precedence and multi-clause boolean chains raise reader backtracking.",
@@ -372,6 +523,7 @@ pub fn rule_catalog() -> Vec<RuleMeta> {
         RuleMeta {
             id: "long-method",
             layer: "meso",
+            axis: "code",
             default_severity: "warning",
             title: "Long Method procedural bloat (declarative data tables and heredocs excluded)",
             evidence: "arXiv:2605.02741: catches block-spanning procedural bloat that per-block complexity metrics fragment.",
@@ -380,6 +532,7 @@ pub fn rule_catalog() -> Vec<RuleMeta> {
         RuleMeta {
             id: "too-many-branches",
             layer: "meso",
+            axis: "complexity",
             default_severity: "warning",
             title: "Too Many Branches across method and nested blocks",
             evidence: "arXiv:2605.02741: catches branch-heavy methods even when branches are split across nested Ruby blocks.",
@@ -388,14 +541,34 @@ pub fn rule_catalog() -> Vec<RuleMeta> {
         RuleMeta {
             id: "ai-slop-stub",
             layer: "meso",
+            axis: "correctness",
             default_severity: "error",
             title: "Unfinished AST stub (todo!(), unimplemented!(), NotImplementedError outside abstract bases)",
             evidence: "AntiSlop taxonomy: AST-level placeholder stubs mask incomplete implementations during autonomous edits.",
             default_fix: "Complete the implementation or explicitly remove dead stub code.",
         },
         RuleMeta {
+            id: "mutable-instance-state",
+            layer: "meso",
+            axis: "state",
+            default_severity: "info",
+            title: "Post-construction instance state mutation with cross-method flow (Ruby Prism)",
+            evidence: "Moseley & Marks (Out of the Tar Pit, 2006) & Coblenz et al. (ICSE 2016): post-construction field writes and receiver mutations read across methods create temporal coupling and execution-order dependence.",
+            default_fix: "Replace mutable instance scratchpad fields with explicit local variables, return values, or an immutable Data/Struct context passed between helpers.",
+        },
+        RuleMeta {
+            id: "shared-mutable-state",
+            layer: "macro",
+            axis: "state",
+            default_severity: "warning",
+            title: "Process/class/fiber-shared mutable state (Ruby Prism / Ractor shareability criterion)",
+            evidence: "Wulf & Shaw (1973) & Ruby Ractor shareability semantics: mutable globals, class variables, class-level ivars, thread/fiber stores, and mutable constants break isolation and concurrency reasoning.",
+            default_fix: "Eliminate shared mutable state by passing explicit dependencies/contexts or isolating state behind a dedicated immutable/external boundary.",
+        },
+        RuleMeta {
             id: "cross-file-duplicate-ast",
             layer: "macro",
+            axis: "code",
             default_severity: "error",
             title: "Modular Mirage: Cross-file normalized AST clone cluster",
             evidence: "Bayardo et al. (WWW 2007) exact Prefix-Filtered Jaccard + Union-Find clustering detects copy-pasted logic across files.",
@@ -404,6 +577,7 @@ pub fn rule_catalog() -> Vec<RuleMeta> {
         RuleMeta {
             id: "unstable-dependency",
             layer: "macro",
+            axis: "coupling",
             default_severity: "warning",
             title: "Modular Mirage: Unstable Dependency (Robert C. Martin SDP violation)",
             evidence: "Robert C. Martin (ASD 2002): stable core modules (low I = Ce/(Ca+Ce)) depending on volatile modules amplify ripple edits.",
@@ -412,6 +586,7 @@ pub fn rule_catalog() -> Vec<RuleMeta> {
         RuleMeta {
             id: "dependency-cycle",
             layer: "macro",
+            axis: "coupling",
             default_severity: "error",
             title: "Modular Mirage: Circular module dependency via Tarjan SCC (Rails layer-aware; model-only SCCs downgraded to info)",
             evidence: "Strongly connected components of length >= 2 (Tarjan 1972) indicate entangled responsibilities across files.",
@@ -420,6 +595,7 @@ pub fn rule_catalog() -> Vec<RuleMeta> {
         RuleMeta {
             id: "git-cochange-coupling",
             layer: "macro",
+            axis: "coupling",
             default_severity: "warning",
             title: "Temporal Coupling: Statistically dependent Git co-change pair (Jaccard >= 0.5, Lift >= 2.0)",
             evidence: "Evolution Radar / Agrawal et al. (SIGMOD 1993): symmetric Jaccard + Lift over non-merge rename-tracked history isolates genuine temporal coupling.",
@@ -428,6 +604,7 @@ pub fn rule_catalog() -> Vec<RuleMeta> {
         RuleMeta {
             id: "git-short-term-churn",
             layer: "macro",
+            axis: "complexity",
             default_severity: "info",
             title: "Change-Complexity Hotspot: High recent Git churn intersecting elevated code complexity",
             evidence: "Nagappan & Ball (ICSE 2005) / Tornhill: files combining top-decile commit churn with elevated Cognitive/Cyclomatic complexity carry the highest maintenance risk.",

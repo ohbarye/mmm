@@ -7,7 +7,7 @@
 **Grounded code quality & Modular Mirage analyzer CLI for humans and autonomous coding agents.**
 
 No arbitrary health scores. No opaque letter grades. No syntax-linter duplication.
-`mmm` focuses on **12 high-signal rules** across three layers — **Micro**, **Meso**, and **Macro** — grounded by default in established software engineering metrics, graph algorithms, and exact statistics (with original detectors adopted only when empirically validated on real codebases), paired with a test-backed **Retention Gate** (`mmm verify`).
+`mmm` focuses on **14 high-signal rules** across three layers — **Micro**, **Meso**, and **Macro** — organized along the **State > Coupling > Complexity > Code** priority hierarchy and grounded by default in established software engineering metrics, graph algorithms, and exact statistics (with original detectors adopted only when empirically validated on real codebases), paired with a test-backed **Retention Gate** (`mmm verify`).
 
 - **Ruby / Rails (deepest support today)**: 2-pass official **Ruby Prism** (`ruby-prism`) + [`cccc-rb`](https://github.com/moznion/cccc) (`cccc-core`) engine for 100% `cccc`-identical Cognitive & Cyclomatic complexity, Ruby 4.0 syntax fidelity, and **Rails Zeitwerk constant-reference dependency graphs**.
 - **TypeScript / TSX / JavaScript / Python / Rust (basic support today, expandable)**: Tree-sitter UAST support for complexity, branching, AST stubs, clones, and relative-import dependency graphs — designed so deeper language-specific engines (e.g. `cccc-*` parity and module alias resolution) can be added over time.
@@ -33,6 +33,7 @@ Yet when humans or AI coding agents evolve a large codebase, a distinct structur
 | Complex multi-clause boolean conditions | Partial | — | **Yes** (`complex-boolean-condition`) |
 | Block-spanning method bloat & branching | Partial | Split per `<block>` | **Yes** (declarative data tables excluded) |
 | AST-only unimplemented stubs (`todo!()`, `NotImplementedError`) | — | — | **Yes** (`ai-slop-stub`, zero comment noise) |
+| Post-construction & process-shared mutable state (Ruby Prism) | Partial (`Style/GlobalVars`) | — | **Yes** (`mutable-instance-state`, `shared-mutable-state`, receiver mutations) |
 | Cross-file $\alpha$-renamed AST clone clusters | — | — | **Yes** (exact Prefix-Filtered Jaccard) |
 | File & condensed package dependency SCCs | — | — | **Yes** (imports + Rails Zeitwerk) |
 | Package coupling & SDP violations ($C_a, C_e, I$) | — | — | **Yes** (with cut-candidate `sample_edges`) |
@@ -55,12 +56,14 @@ By default, every metric and detector in `mmm` maps directly to an established m
 | **Meso** | `long-method` | Effective non-comment lines $\ge 50$, excluding purely declarative data tables & heredocs | arXiv:2605.02741; empirical Rails tuning |
 | **Meso** | `too-many-branches` | Total control-flow branches $\ge 8$ across method and nested blocks | arXiv:2605.02741; catches block-split Rails debt |
 | **Meso** | `ai-slop-stub` | AST-only unimplemented stubs (`todo!()`, `unimplemented!()`, `raise NotImplementedError` outside abstract bases) | AntiSlop taxonomy (safety net for `verify`) |
+| **Meso** | `mutable-instance-state` | Post-construction `@ivar` writes & receiver mutations (`<<`, `[]=`) with cross-method flow (excludes strict `\|\|=`/`defined?` memoization & integer accumulators) | Moseley & Marks (*Out of the Tar Pit*, 2006); Coblenz et al. (*ICSE* 2016) |
+| **Macro** | `shared-mutable-state` | `$global`, `@@cvar`, class-level `@ivar`/`\|\|=`, `Thread.current[]=`, mutable constants & `class_attribute` defaults (`Mutex#synchronize` annotated as `info`) | Wulf & Shaw (1973); Ruby Ractor shareability criterion |
 | **Macro** | `cross-file-duplicate-ast` | Exact $\alpha$-renamed hash buckets + Prefix-Filtered 4-shingle Jaccard $\ge 0.85$ + Union-Find clustering | Bayardo et al., *WWW* 2007 |
 | **Macro** | `dependency-cycle` | Iterative Tarjan Strongly Connected Components ($\|C\| \ge 2$) in $O(\|V\| + \|E\|)$ | Tarjan, *SIAM J. Comput.* 1972 |
 | **Macro** | `unstable-dependency` & Package Graph | $C_a$, $C_e$, and Instability $I = \frac{C_e}{C_a + C_e}$ on both file and condensed package graphs | Robert C. Martin, *ASD* 2002 |
 | **Macro** | `git-cochange-coupling` | Symmetric Jaccard $\frac{c_{AB}}{c_A + c_B - c_{AB}} \ge 0.5$ and Lift $\frac{c_{AB} \cdot N}{c_A \cdot c_B} \ge 2.0$ over non-merge, rename-tracked history | Agrawal et al., *SIGMOD* 1993; Evolution Radar |
 | **Macro** | `git-short-term-churn` | Exact intersection: $(\text{commits} \ge \max(5, p_{90})) \cap (\text{elevated Cognitive or Cyclomatic})$ | Nagappan & Ball, *ICSE* 2005; Tornhill |
-| **Gate** | Retention Gate (`verify`) | Exact `MetricDelta` vector comparison + `--verify-cmd` test execution | Non-regression invariant |
+| **Gate** | Retention Gate (`verify`) | Bounded Pareto dominance over `State > Coupling > Complexity > Code` + config/suppression integrity + `--verify-cmd` | Non-regression & anti-gaming invariant |
 
 ### Design Invariants
 
@@ -92,7 +95,7 @@ By default, every metric and detector in `mmm` maps directly to an established m
 Running `mmm check examples/sample_ruby_app --no-git --human --limit 3`:
 
 ```text
-mmm v0.1.0 | target: examples/sample_ruby_app | status: issues_found
+mmm v0.2.0 | target: examples/sample_ruby_app | status: issues_found
   files: 6 (cache_hits: 0) | functions: 9 | parse_errors: 0 | findings: 8 (suppressed: 1)
   severity   => critical: 0 | error: 4 | warning: 4 | info: 0
   layers     => micro: 2 | meso: 4 | macro: 2
