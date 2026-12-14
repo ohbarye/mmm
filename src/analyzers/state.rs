@@ -356,10 +356,7 @@ impl<'a> RubyStateCollector<'a> {
         if let Some(m) = self.method_stack.last() {
             return m.is_singleton;
         }
-        if !self.owner_stack.is_empty() {
-            return true;
-        }
-        false
+        !self.owner_stack.is_empty()
     }
 
     fn record_shared(&mut self, slot: String, kind: &str, line: usize, memoized: bool) {
