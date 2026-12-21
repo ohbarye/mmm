@@ -11,10 +11,19 @@ use std::time::{SystemTime, UNIX_EPOCH};
 pub const TOOL_NAME: &str = "mmm";
 pub const TOOL_VERSION: &str = env!("CARGO_PKG_VERSION");
 
+#[derive(Debug, Default)]
+pub struct CheckActionFilters<'a> {
+    pub diff_base: Option<&'a str>,
+    pub axis: Option<&'a str>,
+    pub layer: Option<&'a str>,
+    pub file: Option<&'a str>,
+    pub symbol: Option<&'a str>,
+}
+
 fn build_pagination_action(
     target: &str,
     pagination: &Pagination,
-    diff_base: Option<&str>,
+    filters: &CheckActionFilters<'_>,
 ) -> NextAction {
     let next_offset = pagination.offset + pagination.returned;
     let mut params = BTreeMap::new();
@@ -36,19 +45,30 @@ fn build_pagination_action(
             description: "Max findings per page".into(),
         },
     );
-    let diff_flag = diff_base
-        .map(|b| {
-            if b.is_empty() {
-                " --diff".to_string()
-            } else {
-                format!(" --diff {b}")
-            }
-        })
-        .unwrap_or_default();
+    let mut flags = String::new();
+    if let Some(b) = filters.diff_base {
+        if b.is_empty() {
+            flags.push_str(" --diff");
+        } else {
+            flags.push_str(&format!(" --diff {b}"));
+        }
+    }
+    if let Some(a) = filters.axis {
+        flags.push_str(&format!(" --axis {a}"));
+    }
+    if let Some(l) = filters.layer {
+        flags.push_str(&format!(" --layer {l}"));
+    }
+    if let Some(f) = filters.file {
+        flags.push_str(&format!(" --file {f}"));
+    }
+    if let Some(s) = filters.symbol {
+        flags.push_str(&format!(" --symbol {s}"));
+    }
     NextAction {
         id: "fetch_next_page".into(),
         command: format!(
-            "mmm check {target}{diff_flag} --offset {next_offset} --limit {}",
+            "mmm check {target}{flags} --offset {next_offset} --limit {}",
             pagination.limit
         ),
         reason: format!(
@@ -100,21 +120,27 @@ fn build_inspect_hotspot_action(target: &str, top: &Finding) -> NextAction {
     }
 }
 
-fn build_macro_focus_action(target: &str) -> NextAction {
+fn build_axis_focus_action(target: &str, axis: &str, reason: &str) -> NextAction {
     let mut params = BTreeMap::new();
     params.insert(
-        "layer".into(),
+        "axis".into(),
         ParamSpec {
-            value: Some(json!("macro")),
+            value: Some(json!(axis)),
             default: None,
-            r#enum: vec!["micro".into(), "meso".into(), "macro".into(), "syntax".into()],
-            description: "Filter findings to one diagnostic layer".into(),
+            r#enum: vec![
+                "state".into(),
+                "coupling".into(),
+                "complexity".into(),
+                "code".into(),
+                "correctness".into(),
+            ],
+            description: "Filter findings to one optimization axis (State > Coupling > Complexity > Code)".into(),
         },
     );
     NextAction {
-        id: "focus_modular_mirage".into(),
-        command: format!("mmm check {target} --layer macro"),
-        reason: "Address cross-file Modular Mirage debt first so local refactors do not scatter code further.".into(),
+        id: format!("focus_{axis}_axis"),
+        command: format!("mmm check {target} --axis {axis}"),
+        reason: reason.into(),
         params,
     }
 }
@@ -139,7 +165,7 @@ fn build_refactor_loop_actions(target: &str) -> [NextAction; 2] {
     let verify_action = NextAction {
         id: "verify_after_refactor".into(),
         command: format!("mmm verify {target} --verify-cmd \"<test-command>\""),
-        reason: "Run tests and compare exact metric/count deltas against baseline; rejects regressions and local-for-macro Modular Mirage trade-offs.".into(),
+        reason: "Run tests and evaluate asymmetric State > Coupling > Complexity > Code deltas against baseline; allows higher-axis trade-offs while rejecting lower-axis-only regressions.".into(),
         params,
     };
     [snapshot_action, verify_action]
@@ -150,17 +176,33 @@ pub fn build_check_next_actions(
     summary: &Summary,
     pagination: &Pagination,
     page_findings: &[Finding],
-    diff_base: Option<&str>,
+    filters: &CheckActionFilters<'_>,
 ) -> Vec<NextAction> {
     let mut actions = Vec::new();
     if pagination.has_more {
-        actions.push(build_pagination_action(target, pagination, diff_base));
+        actions.push(build_pagination_action(target, pagination, filters));
     }
     if let Some(top) = page_findings.first() {
         actions.push(build_inspect_hotspot_action(target, top));
     }
-    if summary.by_layer.get("macro").copied().unwrap_or(0) > 0 {
-        actions.push(build_macro_focus_action(target));
+    if summary.by_axis.get("correctness").copied().unwrap_or(0) > 0 {
+        actions.push(build_axis_focus_action(
+            target,
+            "correctness",
+            "Address Correctness findings (parse errors / unfinished AST stubs) before structural refactoring.",
+        ));
+    } else if summary.by_axis.get("state").copied().unwrap_or(0) > 0 {
+        actions.push(build_axis_focus_action(
+            target,
+            "state",
+            "Address State findings first (State > Coupling > Complexity > Code): eliminate shared/cross-method mutable state before tuning lower axes.",
+        ));
+    } else if summary.by_axis.get("coupling").copied().unwrap_or(0) > 0 {
+        actions.push(build_axis_focus_action(
+            target,
+            "coupling",
+            "Address Coupling findings first (State > Coupling > Complexity > Code): break dependency cycles and SDP violations before optimizing Code.",
+        ));
     }
     if summary.total_findings > 0 {
         actions.extend(build_refactor_loop_actions(target));
@@ -319,6 +361,14 @@ fn render_human_summary_header(out: &mut String, report: &CheckReport) {
         s.by_layer.get("meso").copied().unwrap_or(0),
         s.by_layer.get("macro").copied().unwrap_or(0),
     ));
+    out.push_str(&format!(
+        "  axes       => state: {} | coupling: {} | complexity: {} | code: {} | correctness: {}\n",
+        s.by_axis.get("state").copied().unwrap_or(0),
+        s.by_axis.get("coupling").copied().unwrap_or(0),
+        s.by_axis.get("complexity").copied().unwrap_or(0),
+        s.by_axis.get("code").copied().unwrap_or(0),
+        s.by_axis.get("correctness").copied().unwrap_or(0),
+    ));
 }
 
 fn render_human_metrics(out: &mut String, s: &Summary) {
@@ -354,9 +404,12 @@ fn render_human_metrics(out: &mut String, s: &Summary) {
     ));
     let gm = &s.graph_metrics;
     out.push_str(&format!(
-        "  macro      => edges={} cycles={} (cross_layer={}) pkg_cycles={} sdp={} clone_clusters={} ({} fns) cochange={} hotspots={}\n",
+        "  macro      => edges={} (fan_out p90={} max={}) cycles={} ({} files, cross_layer={}) pkg_cycles={} sdp={} clone_clusters={} ({} fns) cochange={} hotspots={}\n",
         gm.internal_edges,
+        gm.p90_fan_out,
+        gm.max_fan_out,
         gm.dependency_cycles,
+        gm.dependency_cycle_files,
         gm.cross_layer_cycles,
         gm.package_cycles_count,
         gm.sdp_violations,
@@ -368,11 +421,13 @@ fn render_human_metrics(out: &mut String, s: &Summary) {
     if s.state_metrics.applicable {
         let st = &s.state_metrics;
         out.push_str(&format!(
-            "  state      => shared={} class_ivar={} post_ctor_mut={} cross_method_fields={} stateful_classes={} accumulators={} rails_callbacks={}\n",
+            "  state      => shared={} class_ivar={} post_ctor_mut={} cross_method_fields={} (max/cls={} p90/cls={}) stateful_classes={} accumulators={} rails_callbacks={}\n",
             st.shared_write_sites,
             st.class_level_write_sites,
             st.post_construction_mutation_sites,
             st.cross_method_flow_fields,
+            st.max_cross_method_fields_per_class,
+            st.p90_cross_method_fields_per_class,
             st.stateful_classes,
             st.accumulator_fields,
             st.rails.persistence_callback_registrations,
@@ -491,6 +546,50 @@ pub fn render_check_human(report: &CheckReport) -> String {
     out
 }
 
+fn render_verify_axes_delta_line(
+    out: &mut String,
+    axes: &crate::model::AxisDeltas,
+    legacy_v3: bool,
+) {
+    let state_part = match &axes.state {
+        Some(st) => format!(
+            "shared:{:+} cls:{:+} mut:{:+} flow:{:+} max_cls:{:+}",
+            st.shared_write_sites,
+            st.class_level_write_sites,
+            st.post_construction_mutation_sites,
+            st.cross_method_flow_fields,
+            st.max_cross_method_fields_per_class
+        ),
+        None => "n/a".into(),
+    };
+    let coupling_part = if legacy_v3 {
+        format!(
+            "cyc:{:+} pkg_cyc:{:+} sdp:{:+} edges:{:+} (legacy baseline: re-snapshot for v3)",
+            axes.coupling.dependency_cycles,
+            axes.coupling.package_cycles_count,
+            axes.coupling.sdp_violations,
+            axes.coupling.internal_edges
+        )
+    } else {
+        format!(
+            "cyc_files:{:+} xlayer_files:{:+} pkg_cyc:{:+} sdp:{:+} edges:{:+} fan_out:{:+}",
+            axes.coupling.dependency_cycle_files,
+            axes.coupling.cross_layer_cycle_files,
+            axes.coupling.package_cycle_packages,
+            axes.coupling.sdp_violations,
+            axes.coupling.internal_edges,
+            axes.coupling.max_fan_out
+        )
+    };
+    out.push_str(&format!(
+        "  axes     => state({state_part}) | coupling({coupling_part}) | complexity(cog:{:+} br:{:+}) | code(clones:{:+} lines:{:+})\n",
+        axes.complexity.cognitive_sum,
+        axes.complexity.cyclomatic_branch_sum,
+        axes.code.clone_clusters,
+        axes.code.effective_lines_sum,
+    ));
+}
+
 pub fn render_verify_human(report: &VerifyReport) -> String {
     let mut out = String::new();
     let s = &report.current_summary;
@@ -542,26 +641,11 @@ pub fn render_verify_human(report: &VerifyReport) -> String {
             d.clone_clusters,
         ));
         if let Some(axes) = &d.axes {
-            let state_part = match &axes.state {
-                Some(st) => format!(
-                    "shared:{:+} cls:{:+} mut:{:+} flow:{:+}",
-                    st.shared_write_sites,
-                    st.class_level_write_sites,
-                    st.post_construction_mutation_sites,
-                    st.cross_method_flow_fields
-                ),
-                None => "n/a".into(),
-            };
-            out.push_str(&format!(
-                "  axes     => state({state_part}) | coupling(cyc:{:+} pkg:{:+} sdp:{:+}) | complexity(cog:{:+} br:{:+}) | code(clones:{:+} lines:{:+})\n",
-                axes.coupling.dependency_cycles,
-                axes.coupling.package_cycles_count,
-                axes.coupling.sdp_violations,
-                axes.complexity.cognitive_sum,
-                axes.complexity.cyclomatic_branch_sum,
-                axes.code.clone_clusters,
-                axes.code.effective_lines_sum,
-            ));
+            let legacy_v3 = report
+                .baseline
+                .as_ref()
+                .is_some_and(|b| b.schema_version < 3);
+            render_verify_axes_delta_line(&mut out, axes, legacy_v3);
         }
     }
     for r in &report.reasons {
@@ -599,6 +683,7 @@ fn schema_check_args() -> serde_json::Value {
         { "name": "--file", "type": "optional<string>", "description": "Filter findings matching file path substring" },
         { "name": "--symbol", "type": "optional<string>", "description": "Filter findings matching function/symbol substring" },
         { "name": "--layer", "type": "enum", "enum": ["micro", "meso", "macro", "syntax"], "description": "Filter findings to one layer" },
+        { "name": "--axis", "type": "enum", "enum": ["state", "coupling", "complexity", "code", "correctness"], "description": "Filter findings to one optimization axis (State > Coupling > Complexity > Code)" },
         { "name": "-C, --context", "type": "usize", "default": 0, "description": "Include N surrounding source code lines per finding" },
         { "name": "--format", "type": "enum", "default": "json", "enum": ["json", "jsonl", "sarif", "simple", "human"], "description": "Output format" },
         { "name": "--compact", "type": "bool", "default": false, "description": "Emit compact single-line JSON (lowest token usage)" },
@@ -707,23 +792,40 @@ description: Use the `mmm` CLI to detect and autonomously refactor Modular Mirag
 
 # `mmm` CLI Agent Workflow (Auto-Generated from v{TOOL_VERSION})
 
-> Never pipe `mmm` through `tail`, `head`, or `sed`. Use `--limit`, `--offset`, `--lang`, `--file`, `--symbol`, `--layer`, `-C`, and `--compact` directly.
+> Never pipe `mmm` through `tail`, `head`, or `sed`. Use `--limit`, `--offset`, `--lang`, `--file`, `--symbol`, `--layer`, `--axis`, `-C`, and `--compact` directly.
+
+## Optimization Priority (`State > Coupling > Complexity > Code`)
+Findings from `mmm check` are ordered by axis priority (`Correctness > State > Coupling > Complexity > Code`) before severity so higher-leverage structural issues always surface before cosmetic Code duplication or length.
+
+- **Allowed higher-axis trade-offs** (`mmm verify` accepts with explicit trade-off disclosure):
+  1. Reducing **State** (e.g., demoting `$global`/`@@cvar` to `@ivar`, splitting a multi-field class, or isolating state into a dedicated collaborator) may increase acyclic Coupling or Code (no new circular dependencies, Complexity stays within thresholds).
+  2. Reducing **Coupling** (breaking cycles, shrinking SCC participant files, fixing SDP, or cutting fan-out/edges) may increase Complexity within thresholds or Code.
+  3. Reducing **Complexity** (e.g., un-abstracting a wrong abstraction) may increase Code **including duplication/clones** when State and Coupling do not regress.
+  4. Reducing **Code** (deduplication / shortening) is accepted **only** when State, Coupling, and Complexity do not regress.
+- **Explicit Scope Boundaries**:
+  - Static State analysis covers in-memory Ruby state only; DB / ActiveRecord persistent state is intentionally out of scope.
+  - Non-Ruby languages currently report `state_metrics.applicable = false` (only Coupling, Complexity, and Code are evaluated in `verify`).
+  - Running `mmm verify` without a saved `.mmm/baseline.json` checks tests and syntax only (`decision_rule: "test_and_syntax_only"`).
 
 ## Supported Languages
-- **Deepest support today**: `ruby` (`rb`) — official Ruby Prism + `cccc-rb` + Rails Zeitwerk dependency graph.
+- **Deepest support today**: `ruby` (`rb`) — official Ruby Prism + `cccc-rb` + Rails Zeitwerk dependency graph + static in-memory state observation.
 - **Basic support today (Tree-sitter, expandable)**: `typescript` (`ts`), `tsx`, `javascript` (`js`/`es`), `python` (`py`), `rust` (`rs`).
 
 ## Standard Autonomous Improvement Loop
 
-1. **Measure baseline (JSON by default, parallel + optional `--cache`)**:
+1. **Measure baseline (JSON by default, ordered by `State > Coupling > Complexity > Code`)**:
    ```bash
    mmm check . --lang ruby --cache --limit 20
+   ```
+   Focus on a single optimization axis:
+   ```bash
+   mmm check . --axis state
    ```
    For PR/change-only diff scoping and CI severity gating:
    ```bash
    mmm check . --diff HEAD~1 --fail-on error
    ```
-   For cross-file complexity ranking (`cccc`-style; `summary.function_metrics` includes `sum`/`mean`/`median`/`p90`/`p95`/`max` rollups and `summary.graph_metrics` includes exact file/package cycle counts, condensed architectural package Ca/Ce/I coupling, SDP/clone counts, and Git co-change/hotspot counts):
+   For cross-file complexity ranking (`cccc`-style; `summary.function_metrics` includes `sum`/`mean`/`median`/`p90`/`p95`/`max` rollups and `summary.graph_metrics` includes exact file/package cycle counts, cycle participant file counts, fan-out p90/max, condensed architectural package Ca/Ce/I coupling, SDP/clone counts, and Git co-change/hotspot counts):
    ```bash
    mmm check . --top-cognitive 10
    ```
@@ -743,8 +845,8 @@ description: Use the `mmm` CLI to detect and autonomously refactor Modular Mirag
    ```bash
    mmm verify . --verify-cmd "bundle exec rspec"
    ```
-   - `decision: "ACCEPT"` means tests pass, config/suppression integrity held, and exact `State > Coupling > Complexity > Code` bounded dominance held or improved without Modular Mirage regression.
-   - `decision: "REJECT"` exits non-zero and prints a tail summary + full log path.
+   - `decision: "ACCEPT"` with a baseline means tests pass, config/suppression/`--no-git` integrity held, zero new Correctness findings (`parse-error` / `ai-slop-stub`; non-Correctness severity overrides are evaluated through the 4-axis gate rather than bypassing it), and the asymmetric `State > Coupling > Complexity > Code` guardrail accepted the change (`pareto` or explicit `traded:*` rule).
+   - `decision: "REJECT"` exits non-zero and prints a tail summary + targeted `--axis <axis>` next action(s) + full log path.
 
 ## Active Rules (Single Source of Truth)
 

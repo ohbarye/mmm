@@ -8,7 +8,7 @@ use std::fs;
 use std::hash::{Hash, Hasher};
 use std::path::Path;
 
-const CACHE_SCHEMA_VERSION: u32 = 7;
+const CACHE_SCHEMA_VERSION: u32 = 9;
 
 /// Lightweight cached summary of a single parsed file (inspired by `moznion/cccc --cache`).
 /// Keeps macro cross-file analysis accurate without re-running Tree-sitter on unchanged files.

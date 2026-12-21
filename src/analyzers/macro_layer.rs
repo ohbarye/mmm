@@ -87,8 +87,24 @@ pub fn build_inheritance_index(files: &[CachedFileAnalysis]) -> InheritanceIndex
 pub struct MacroAnalysisOutput {
     pub findings: Vec<Finding>,
     pub internal_edges: usize,
+    pub max_fan_out: usize,
+    pub p90_fan_out: usize,
     pub packages: Vec<PackageMetrics>,
     pub package_cycles: Vec<PackageCycleSummary>,
+}
+
+fn compute_fan_out_stats(files: &[CachedFileAnalysis], graph: &DepGraph) -> (usize, usize) {
+    let mut outs: Vec<usize> = files
+        .iter()
+        .map(|f| graph.outgoing.get(&f.rel_path).map_or(0, BTreeSet::len))
+        .collect();
+    if outs.is_empty() {
+        return (0, 0);
+    }
+    outs.sort_unstable();
+    let n = outs.len();
+    let rank90 = (90 * n).div_ceil(100).clamp(1, n);
+    (outs[n - 1], outs[rank90 - 1])
 }
 
 pub fn analyze_macro(
@@ -112,6 +128,7 @@ pub fn analyze_macro(
     // 2. Module Dependency Graph: Unstable Dependency, Dependency Cycles, Scattered Micro-Fragments
     let graph = build_dependency_graph(files);
     let internal_edges: usize = graph.outgoing.values().map(BTreeSet::len).sum();
+    let (max_fan_out, p90_fan_out) = compute_fan_out_stats(files, &graph);
     detect_dependency_smells(files, &graph, inheritance, &mut seq, &mut findings);
 
     // 2d. Condensed Architectural Package Graph (Robert C. Martin Ca/Ce/I + package-level Tarjan SCCs)
@@ -127,6 +144,8 @@ pub fn analyze_macro(
     MacroAnalysisOutput {
         findings,
         internal_edges,
+        max_fan_out,
+        p90_fan_out,
         packages,
         package_cycles,
     }
@@ -392,10 +411,13 @@ fn build_clone_cluster_finding(
         .fold(0.0_f64, f64::max);
     let is_exact = members.iter().any(|&i| state.exact_edge[i]);
 
+    // Code is the lowest priority axis (State > Coupling > Complexity > Code):
+    // clones are Warning/Info (never Error) so duplication never outranks State/Coupling
+    // or vetoes legitimate Complexity-reducing un-abstraction.
     let sev = if is_exact || similarity >= 0.92 {
-        Severity::Error
-    } else {
         Severity::Warning
+    } else {
+        Severity::Info
     };
     let mut metrics = BTreeMap::new();
     metrics.insert(
@@ -451,7 +473,7 @@ fn build_clone_cluster_finding(
             distinct_files_len
         ),
         fix_hint: format!(
-            "Extract the duplicated logic shared across {} files (starting with '{}' and '{}') into a single canonical shared module/concern.",
+            "Review duplicated logic across {} files (starting with '{}' and '{}'). Extract into a shared helper ONLY if doing so does not increase State, Coupling, or Complexity; otherwise keep duplication (or mark with --boundary) to avoid a wrong abstraction.",
             distinct_files_len, primary.file.rel_path, peers[0].file.rel_path
         ),
         location: Location {

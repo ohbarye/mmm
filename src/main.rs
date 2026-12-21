@@ -11,7 +11,7 @@ use mmm::model::{
 use mmm::output::{
     build_check_next_actions, generate_schema_json, generate_skill_markdown, render_check_human,
     render_check_json, render_check_jsonl, render_check_sarif, render_check_simple,
-    render_verify_human, write_log_file, TOOL_NAME, TOOL_VERSION,
+    render_verify_human, write_log_file, CheckActionFilters, TOOL_NAME, TOOL_VERSION,
 };
 use serde_json::json;
 use std::collections::BTreeMap;
@@ -55,6 +55,27 @@ impl From<LayerArg> for Layer {
             LayerArg::Meso => Layer::Meso,
             LayerArg::Macro => Layer::Macro,
             LayerArg::Syntax => Layer::Syntax,
+        }
+    }
+}
+
+#[derive(Copy, Clone, Debug, PartialEq, Eq, ValueEnum)]
+enum AxisArg {
+    State,
+    Coupling,
+    Complexity,
+    Code,
+    Correctness,
+}
+
+impl From<AxisArg> for Axis {
+    fn from(v: AxisArg) -> Self {
+        match v {
+            AxisArg::State => Axis::State,
+            AxisArg::Coupling => Axis::Coupling,
+            AxisArg::Complexity => Axis::Complexity,
+            AxisArg::Code => Axis::Code,
+            AxisArg::Correctness => Axis::Correctness,
         }
     }
 }
@@ -135,6 +156,10 @@ struct CheckCliArgs {
     /// Filter findings by diagnostic layer
     #[arg(long, value_enum)]
     layer: Option<LayerArg>,
+
+    /// Filter findings by optimization axis (State > Coupling > Complexity > Code, plus Correctness)
+    #[arg(long, value_enum)]
+    axis: Option<AxisArg>,
 
     /// Surrounding lines of source context to attach to each finding
     #[arg(short = 'C', long, default_value_t = 0)]
@@ -273,6 +298,7 @@ fn main() -> ExitCode {
             file: c.file,
             symbol: c.symbol,
             layer: c.layer.map(Into::into),
+            axis: c.axis.map(Into::into),
             context: c.context,
             format: if c.human { OutputFormat::Human } else { c.format },
             compact: c.compact,
@@ -331,6 +357,7 @@ struct CheckArgs {
     file: Option<String>,
     symbol: Option<String>,
     layer: Option<Layer>,
+    axis: Option<Axis>,
     context: usize,
     format: OutputFormat,
     compact: bool,
@@ -555,6 +582,47 @@ fn emit_check_gate_failure(
     );
 }
 
+fn assemble_check_report(
+    args: &CheckArgs,
+    target_str: String,
+    config_path: Option<PathBuf>,
+    result: &AnalysisResult,
+    log_path: Option<String>,
+) -> CheckReport {
+    let (page_findings, pagination) =
+        build_pagination(&result.filtered_findings, args.offset, args.limit);
+    let action_filters = CheckActionFilters {
+        diff_base: args.diff.as_deref(),
+        axis: args.axis.map(|a| a.as_str()),
+        layer: args.layer.map(|l| l.as_str()),
+        file: args.file.as_deref(),
+        symbol: args.symbol.as_deref(),
+    };
+    let next_actions = build_check_next_actions(
+        &target_str,
+        &result.summary,
+        &pagination,
+        &page_findings,
+        &action_filters,
+    );
+    CheckReport {
+        tool: TOOL_NAME.into(),
+        version: TOOL_VERSION.into(),
+        target: target_str,
+        config_path: config_path.map(|p| p.to_string_lossy().to_string()),
+        diff_base: args
+            .diff
+            .as_deref()
+            .map(|d| if d.is_empty() { "WORKING_TREE".into() } else { d.to_string() }),
+        summary: result.summary.clone(),
+        pagination,
+        findings: page_findings,
+        top_functions: result.top_functions.clone(),
+        next_actions,
+        log_path,
+    }
+}
+
 fn run_check(args: CheckArgs) -> ExitCode {
     let target_str = args.path.to_string_lossy().to_string();
 
@@ -584,9 +652,10 @@ fn run_check(args: CheckArgs) -> ExitCode {
         use_git_history: args.use_git,
         diff_scope,
         context_lines: args.context,
-        filter_file: args.file,
-        filter_symbol: args.symbol,
+        filter_file: args.file.clone(),
+        filter_symbol: args.symbol.clone(),
         filter_layer: args.layer,
+        filter_axis: args.axis,
         cache_path,
         top_cognitive: args.top_cognitive,
         top_cyclomatic: args.top_cyclomatic,
@@ -600,16 +669,6 @@ fn run_check(args: CheckArgs) -> ExitCode {
         }
     };
 
-    let (page_findings, pagination) =
-        build_pagination(&result.filtered_findings, args.offset, args.limit);
-    let next_actions = build_check_next_actions(
-        &target_str,
-        &result.summary,
-        &pagination,
-        &page_findings,
-        args.diff.as_deref(),
-    );
-
     let gate_eval = evaluate_check_gates(
         &result,
         args.max_cognitive,
@@ -622,22 +681,7 @@ fn run_check(args: CheckArgs) -> ExitCode {
         None
     };
 
-    let report = CheckReport {
-        tool: TOOL_NAME.into(),
-        version: TOOL_VERSION.into(),
-        target: target_str,
-        config_path: loaded_cfg.path.map(|p| p.to_string_lossy().to_string()),
-        diff_base: args
-            .diff
-            .map(|d| if d.is_empty() { "WORKING_TREE".into() } else { d }),
-        summary: result.summary.clone(),
-        pagination,
-        findings: page_findings,
-        top_functions: result.top_functions.clone(),
-        next_actions,
-        log_path: log_path.clone(),
-    };
-
+    let report = assemble_check_report(&args, target_str, loaded_cfg.path, &result, log_path.clone());
     emit_check_report(&report, args.format, args.compact);
 
     if gate_eval.failed() {
@@ -664,6 +708,7 @@ fn default_analysis_options(config: MmmConfig, use_git_history: bool) -> Analysi
         filter_file: None,
         filter_symbol: None,
         filter_layer: None,
+        filter_axis: None,
         cache_path: None,
         top_cognitive: None,
         top_cyclomatic: None,
@@ -683,6 +728,7 @@ fn build_baseline_snapshot(
     path: &Path,
     cfg: &MmmConfig,
     result: &AnalysisResult,
+    use_git: bool,
 ) -> BaselineSnapshot {
     let now_s = SystemTime::now()
         .duration_since(UNIX_EPOCH)
@@ -696,6 +742,7 @@ fn build_baseline_snapshot(
         target: path.to_string_lossy().to_string(),
         config_hash: Some(compute_config_hash_hex(cfg)),
         rule_catalog_hash: Some(rule_catalog_hash_hex()),
+        use_git: Some(use_git),
         files_analyzed: result.summary.files_analyzed,
         suppressed_findings: result.summary.suppressed_findings,
         total_findings: result.summary.total_findings,
@@ -745,7 +792,7 @@ fn run_snapshot(
         return ExitCode::from(1);
     }
 
-    let snapshot = build_baseline_snapshot(&path, &cfg_clone, &result);
+    let snapshot = build_baseline_snapshot(&path, &cfg_clone, &result, use_git);
     let serialized = serde_json::to_string_pretty(&snapshot).unwrap_or_else(|_| "{}".into());
     if let Err(e) = fs::write(&out_path, &serialized) {
         emit_cli_error(
@@ -846,9 +893,77 @@ fn execute_verify_command(base_dir: &Path, verify_cmd: &str) -> VerifyCommandRes
     }
 }
 
+fn static_complexity_count_from_fps(fps: &[String]) -> isize {
+    fps.iter()
+        .filter(|fp| {
+            let r = fp.split(':').next().unwrap_or("");
+            rule_axis(r) == Axis::Complexity && !r.starts_with("git-")
+        })
+        .count() as isize
+}
+
+fn static_complexity_count_from_summary(s: &Summary) -> isize {
+    s.by_rule
+        .iter()
+        .filter(|(r, _)| rule_axis(r) == Axis::Complexity && !r.starts_with("git-"))
+        .map(|(_, &c)| c)
+        .sum::<usize>() as isize
+}
+
+fn baseline_axis_count(b: &BaselineSnapshot, axis: Axis) -> isize {
+    if b.schema_version >= 2 {
+        return layer_count(&b.by_axis, axis.as_str());
+    }
+    b.finding_fingerprints
+        .iter()
+        .filter(|fp| rule_axis(fp.split(':').next().unwrap_or("")) == axis)
+        .count() as isize
+}
+
+fn compute_coupling_delta(s: &Summary, b: &BaselineSnapshot, has_v3: bool) -> CouplingAxisDelta {
+    CouplingAxisDelta {
+        cross_layer_cycles: s.graph_metrics.cross_layer_cycles as isize
+            - b.graph_metrics.cross_layer_cycles as isize,
+        cross_layer_cycle_files: if has_v3 {
+            s.graph_metrics.cross_layer_cycle_files as isize
+                - b.graph_metrics.cross_layer_cycle_files as isize
+        } else {
+            0
+        },
+        dependency_cycles: s.graph_metrics.dependency_cycles as isize
+            - b.graph_metrics.dependency_cycles as isize,
+        dependency_cycle_files: if has_v3 {
+            s.graph_metrics.dependency_cycle_files as isize
+                - b.graph_metrics.dependency_cycle_files as isize
+        } else {
+            0
+        },
+        package_cycles_count: s.graph_metrics.package_cycles_count as isize
+            - b.graph_metrics.package_cycles_count as isize,
+        package_cycle_packages: if has_v3 {
+            s.graph_metrics.package_cycle_packages as isize
+                - b.graph_metrics.package_cycle_packages as isize
+        } else {
+            0
+        },
+        sdp_violations: s.graph_metrics.sdp_violations as isize
+            - b.graph_metrics.sdp_violations as isize,
+        internal_edges: s.graph_metrics.internal_edges as isize
+            - b.graph_metrics.internal_edges as isize,
+        max_fan_out: if has_v3 {
+            s.graph_metrics.max_fan_out as isize - b.graph_metrics.max_fan_out as isize
+        } else {
+            0
+        },
+    }
+}
+
 fn compute_axis_deltas(s: &Summary, b: &BaselineSnapshot) -> AxisDeltas {
+    let has_v3 = b.schema_version >= 3;
+    // Distinguish v1 (state_metrics == None: unknown) from v2/v3 with 0 Ruby files (applicable == false)
+    // where newly adding Ruby shared/instance state MUST be detected as a State regression.
     let state = match &b.state_metrics {
-        Some(bs) if bs.applicable && s.state_metrics.applicable => Some(StateAxisDelta {
+        Some(bs) if bs.applicable || s.state_metrics.applicable => Some(StateAxisDelta {
             shared_write_sites: s.state_metrics.shared_write_sites as isize
                 - bs.shared_write_sites as isize,
             class_level_write_sites: s.state_metrics.class_level_write_sites as isize
@@ -858,21 +973,16 @@ fn compute_axis_deltas(s: &Summary, b: &BaselineSnapshot) -> AxisDeltas {
                 - bs.post_construction_mutation_sites as isize,
             cross_method_flow_fields: s.state_metrics.cross_method_flow_fields as isize
                 - bs.cross_method_flow_fields as isize,
+            max_cross_method_fields_per_class: if has_v3 {
+                s.state_metrics.max_cross_method_fields_per_class as isize
+                    - bs.max_cross_method_fields_per_class as isize
+            } else {
+                0
+            },
         }),
         _ => None,
     };
-
-    let coupling = CouplingAxisDelta {
-        cross_layer_cycles: s.graph_metrics.cross_layer_cycles as isize
-            - b.graph_metrics.cross_layer_cycles as isize,
-        dependency_cycles: s.graph_metrics.dependency_cycles as isize
-            - b.graph_metrics.dependency_cycles as isize,
-        package_cycles_count: s.graph_metrics.package_cycles_count as isize
-            - b.graph_metrics.package_cycles_count as isize,
-        sdp_violations: s.graph_metrics.sdp_violations as isize
-            - b.graph_metrics.sdp_violations as isize,
-    };
-
+    let coupling = compute_coupling_delta(s, b, has_v3);
     let b_branch_sum = if b.schema_version >= 2 {
         b.function_metrics.cyclomatic_branch_sum as isize
     } else {
@@ -884,8 +994,8 @@ fn compute_axis_deltas(s: &Summary, b: &BaselineSnapshot) -> AxisDeltas {
         s.function_metrics.cyclomatic_complexity.sum as isize
     };
     let complexity = ComplexityAxisDelta {
-        complexity_findings: layer_count(&s.by_axis, "complexity")
-            - layer_count(&b.by_axis, "complexity"),
+        complexity_findings: static_complexity_count_from_summary(s)
+            - static_complexity_count_from_fps(&b.finding_fingerprints),
         cognitive_max: s.function_metrics.cognitive_complexity.max as isize
             - b.function_metrics.cognitive_complexity.max as isize,
         cyclomatic_max: s.function_metrics.cyclomatic_complexity.max as isize
@@ -894,7 +1004,6 @@ fn compute_axis_deltas(s: &Summary, b: &BaselineSnapshot) -> AxisDeltas {
             - b.function_metrics.cognitive_complexity.sum as isize,
         cyclomatic_branch_sum: s_branch_sum - b_branch_sum,
     };
-
     let code = CodeAxisDelta {
         clone_clusters: s.graph_metrics.clone_clusters as isize
             - b.graph_metrics.clone_clusters as isize,
@@ -902,9 +1011,8 @@ fn compute_axis_deltas(s: &Summary, b: &BaselineSnapshot) -> AxisDeltas {
             - b.graph_metrics.cloned_functions as isize,
         effective_lines_sum: s.function_metrics.effective_lines.sum as isize
             - b.function_metrics.effective_lines.sum as isize,
-        code_findings: layer_count(&s.by_axis, "code") - layer_count(&b.by_axis, "code"),
+        code_findings: layer_count(&s.by_axis, "code") - baseline_axis_count(b, Axis::Code),
     };
-
     AxisDeltas {
         state,
         coupling,
@@ -943,54 +1051,53 @@ fn compute_metric_delta(s: &Summary, b: &BaselineSnapshot) -> MetricDelta {
     }
 }
 
-#[derive(Default)]
-struct NewFingerprintsByAxis {
-    state: usize,
-    coupling: usize,
-    complexity: usize,
-    code: usize,
-    correctness: usize,
-    samples: Vec<String>,
-}
-
-fn diff_fingerprints_by_axis(
+/// Counts:
+/// 1) new Correctness findings (`rule:file:symbol` multiset excess)
+/// 2) new static Complexity findings by `(rule_id, symbol)` so moving an existing complex
+///    method across files is not penalized while introducing a brand-new complex method is caught
+///    even if another method was simplified in the same edit.
+fn count_new_guarded_findings(
     baseline_fps: &[String],
     current_findings: &[Finding],
-    ignore_state_axis: bool,
-) -> NewFingerprintsByAxis {
-    let mut base_counts: BTreeMap<&str, usize> = BTreeMap::new();
+) -> (usize, usize) {
+    let mut base_corr: BTreeMap<&str, usize> = BTreeMap::new();
+    let mut base_comp_sym: BTreeMap<(&str, &str), usize> = BTreeMap::new();
     for fp in baseline_fps {
-        *base_counts.entry(fp.as_str()).or_insert(0) += 1;
-    }
-    let mut cur_counts: BTreeMap<String, usize> = BTreeMap::new();
-    for f in current_findings {
-        *cur_counts.entry(finding_fingerprint(f)).or_insert(0) += 1;
+        let mut parts = fp.splitn(3, ':');
+        let rule_id = parts.next().unwrap_or("");
+        let _file = parts.next().unwrap_or("");
+        let sym = parts.next().unwrap_or("*");
+        match rule_axis(rule_id) {
+            Axis::Correctness => *base_corr.entry(fp.as_str()).or_insert(0) += 1,
+            Axis::Complexity if !rule_id.starts_with("git-") => {
+                *base_comp_sym.entry((rule_id, sym)).or_insert(0) += 1;
+            }
+            _ => {}
+        }
     }
 
-    let mut out = NewFingerprintsByAxis::default();
-    for (fp, cur_n) in cur_counts {
-        let base_n = base_counts.get(fp.as_str()).copied().unwrap_or(0);
-        if cur_n <= base_n {
-            continue;
-        }
-        let excess = cur_n - base_n;
-        let rule_id = fp.split(':').next().unwrap_or("");
-        let axis = rule_axis(rule_id);
-        if ignore_state_axis && axis == Axis::State {
-            continue;
-        }
-        match axis {
-            Axis::State => out.state += excess,
-            Axis::Coupling => out.coupling += excess,
-            Axis::Complexity => out.complexity += excess,
-            Axis::Code => out.code += excess,
-            Axis::Correctness => out.correctness += excess,
-        }
-        if out.samples.len() < 5 {
-            out.samples.push(fp);
+    let mut cur_corr: BTreeMap<String, usize> = BTreeMap::new();
+    let mut cur_comp_sym: BTreeMap<(&str, &str), usize> = BTreeMap::new();
+    for f in current_findings {
+        match f.axis {
+            Axis::Correctness => *cur_corr.entry(finding_fingerprint(f)).or_insert(0) += 1,
+            Axis::Complexity if !f.rule_id.starts_with("git-") => {
+                let sym = f.location.symbol.as_deref().unwrap_or("*");
+                *cur_comp_sym.entry((f.rule_id.as_str(), sym)).or_insert(0) += 1;
+            }
+            _ => {}
         }
     }
-    out
+
+    let new_correctness = cur_corr
+        .iter()
+        .map(|(fp, &n)| n.saturating_sub(base_corr.get(fp.as_str()).copied().unwrap_or(0)))
+        .sum();
+    let new_complexity_symbols = cur_comp_sym
+        .iter()
+        .map(|(key, &n)| n.saturating_sub(base_comp_sym.get(key).copied().unwrap_or(0)))
+        .sum();
+    (new_correctness, new_complexity_symbols)
 }
 
 fn pareto_status(vals: &[isize]) -> (bool, bool) {
@@ -1008,7 +1115,7 @@ struct DeltaDecision {
 fn check_baseline_integrity(
     b: &BaselineSnapshot,
     cur_config_hash: &str,
-    cur_catalog_hash: &str,
+    cur_use_git: bool,
     axes: &AxisDeltas,
     reasons: &mut Vec<String>,
 ) -> bool {
@@ -1020,6 +1127,14 @@ fn check_baseline_integrity(
         );
         return false;
     }
+    if let Some(bg) = b.use_git
+        && bg != cur_use_git
+    {
+        reasons.push(
+            "Integrity check failed: --no-git flag differs from baseline snapshot. Use matching git mode or re-run `mmm snapshot`.".into(),
+        );
+        return false;
+    }
     if axes.suppressed_findings > 0 {
         reasons.push(format!(
             "Integrity check failed: inline suppressions increased by {:+}. Refusing to accept suppression-based debt reduction.",
@@ -1027,12 +1142,88 @@ fn check_baseline_integrity(
         ));
         return false;
     }
-    if b.rule_catalog_hash.as_deref() != Some(cur_catalog_hash) && b.state_metrics.is_none() {
+    if b.state_metrics.is_none() {
         reasons.push(
-            "Baseline predates state metrics (schema v1); State axis is marked unknown (no credit, no regression). Run `mmm snapshot` to upgrade baseline.".into(),
+            "Baseline predates state metrics (schema v1); State axis and v3 graph metrics (cycle_files, cross_layer_cycle_files, max_fan_out) are omitted. Run `mmm snapshot` to upgrade baseline.".into(),
         );
+    } else if b.schema_version < BASELINE_SCHEMA_VERSION {
+        reasons.push(format!(
+            "Baseline uses schema v{} (< v{}); v3 metrics (max_cross_method_fields_per_class, dependency_cycle_files, cross_layer_cycle_files, package_cycle_packages, max_fan_out) are omitted and default-parameter Ruby DI edges may differ. Run `mmm snapshot` to upgrade baseline.",
+            b.schema_version, BASELINE_SCHEMA_VERSION
+        ));
     }
     true
+}
+
+/// Intra-State visibility hierarchy grounded in Ractor shareability & Wulf & Shaw (1973):
+/// shared (global/cvar/thread/env/const) > class-level (@ivar on class) > instance-level (@ivar).
+/// Demoting wider-scope state to narrower-scope state is an improvement ONLY when downstream
+/// increases are bounded by the demoted count (conservation bound); proliferating state is rejected.
+fn evaluate_state_axis(st: &StateAxisDelta) -> (bool, bool) {
+    if st.shared_write_sites > 0 {
+        return (false, true);
+    }
+    if st.shared_write_sites < 0 {
+        let k = -st.shared_write_sites;
+        let bounded = st.class_level_write_sites <= k
+            && st.post_construction_mutation_sites <= k
+            && st.cross_method_flow_fields <= k
+            && st.max_cross_method_fields_per_class <= k;
+        return if bounded { (true, false) } else { (false, true) };
+    }
+    if st.class_level_write_sites > 0 {
+        return (false, true);
+    }
+    if st.class_level_write_sites < 0 {
+        let k = -st.class_level_write_sites;
+        let bounded = st.post_construction_mutation_sites <= k
+            && st.cross_method_flow_fields <= k
+            && st.max_cross_method_fields_per_class <= k;
+        return if bounded { (true, false) } else { (false, true) };
+    }
+    pareto_status(&[
+        st.post_construction_mutation_sites,
+        st.cross_method_flow_fields,
+        st.max_cross_method_fields_per_class,
+    ])
+}
+
+/// Intra-Coupling hierarchy:
+/// Tier 1a: structural cycles measured by participating file/package counts (v3+) so merging
+///   two SCCs (same-layer or cross-layer) into one larger SCC can never look like progress.
+/// Tier 1b: SDP violations (an SDP drop only counts as Coupling improvement when Tier 2 does not
+///   regress, preventing gaming by adding outgoing edges to raise Instability above threshold).
+/// Tier 2: acyclic dependency density (`internal_edges` always; `max_fan_out` on v3+).
+fn evaluate_coupling_axis(cp: &CouplingAxisDelta, has_v3: bool) -> (bool, bool) {
+    let xlayer_metric = if has_v3 {
+        cp.cross_layer_cycle_files
+    } else {
+        cp.cross_layer_cycles
+    };
+    let cycle_metric = if has_v3 {
+        cp.dependency_cycle_files
+    } else {
+        cp.dependency_cycles
+    };
+    let pkg_cycle_metric = if has_v3 {
+        cp.package_cycle_packages
+    } else {
+        cp.package_cycles_count
+    };
+    let (cycle_imp, cycle_reg) = pareto_status(&[xlayer_metric, cycle_metric, pkg_cycle_metric]);
+    let sdp_imp = cp.sdp_violations < 0;
+    let sdp_reg = cp.sdp_violations > 0;
+    let (t2_imp, t2_reg) = if has_v3 {
+        pareto_status(&[cp.internal_edges, cp.max_fan_out])
+    } else {
+        pareto_status(&[cp.internal_edges])
+    };
+
+    let improved = (cycle_imp && !sdp_reg)
+        || (!cycle_reg && sdp_imp && !t2_reg)
+        || (!cycle_reg && !sdp_reg && t2_imp);
+    let regressed = cycle_reg || sdp_reg || (!cycle_imp && t2_reg);
+    (improved, regressed)
 }
 
 struct AxisEvalFlags {
@@ -1040,6 +1231,7 @@ struct AxisEvalFlags {
     state_regressed: bool,
     coupling_improved: bool,
     coupling_regressed: bool,
+    cycles_regressed: bool,
     complexity_improved: bool,
     complexity_regressed: bool,
     code_improved: bool,
@@ -1049,25 +1241,30 @@ struct AxisEvalFlags {
 }
 
 impl AxisEvalFlags {
-    fn from_deltas(d: &MetricDelta, axes: &AxisDeltas) -> Self {
+    fn from_deltas(d: &MetricDelta, axes: &AxisDeltas, has_v3: bool) -> Self {
         let (state_improved, state_regressed) = axes
             .state
             .as_ref()
-            .map(|st| {
-                pareto_status(&[
-                    st.shared_write_sites,
-                    st.class_level_write_sites,
-                    st.post_construction_mutation_sites,
-                    st.cross_method_flow_fields,
-                ])
-            })
+            .map(evaluate_state_axis)
             .unwrap_or((false, false));
-        let (coupling_improved, coupling_regressed) = pareto_status(&[
-            axes.coupling.cross_layer_cycles,
-            axes.coupling.dependency_cycles,
-            axes.coupling.package_cycles_count,
-            axes.coupling.sdp_violations,
-        ]);
+        let (coupling_improved, coupling_regressed) =
+            evaluate_coupling_axis(&axes.coupling, has_v3);
+        let xlayer_metric = if has_v3 {
+            axes.coupling.cross_layer_cycle_files
+        } else {
+            axes.coupling.cross_layer_cycles
+        };
+        let cycle_metric = if has_v3 {
+            axes.coupling.dependency_cycle_files
+        } else {
+            axes.coupling.dependency_cycles
+        };
+        let pkg_cycle_metric = if has_v3 {
+            axes.coupling.package_cycle_packages
+        } else {
+            axes.coupling.package_cycles_count
+        };
+        let cycles_regressed = xlayer_metric > 0 || cycle_metric > 0 || pkg_cycle_metric > 0;
         let (complexity_improved, complexity_regressed) = pareto_status(&[
             axes.complexity.complexity_findings,
             axes.complexity.cognitive_max,
@@ -1091,6 +1288,7 @@ impl AxisEvalFlags {
             state_regressed,
             coupling_improved,
             coupling_regressed,
+            cycles_regressed,
             complexity_improved,
             complexity_regressed,
             code_improved,
@@ -1100,94 +1298,195 @@ impl AxisEvalFlags {
         }
     }
 
-    fn is_modular_mirage(&self, new_fps: &NewFingerprintsByAxis) -> bool {
-        let higher_state_or_coupling = self.state_regressed
-            || new_fps.state > 0
-            || self.coupling_regressed
-            || new_fps.coupling > 0
-            || self.clone_regressed;
-        let lower_improved =
-            self.local_improved || self.complexity_improved || self.code_improved;
-        (lower_improved && higher_state_or_coupling)
+    /// True only when a lower-priority axis improved at the expense of a higher-priority axis
+    /// (State > Coupling > Complexity > Code). Code clones never count as a higher axis.
+    fn is_modular_mirage(&self) -> bool {
+        let below_state =
+            self.coupling_improved || self.complexity_improved || self.code_improved || self.local_improved;
+        let below_coupling = self.complexity_improved || self.code_improved || self.local_improved;
+        (below_state && self.state_regressed)
+            || (below_coupling && self.coupling_regressed)
             || (self.code_improved && self.complexity_regressed)
     }
 }
 
-fn evaluate_bounded_tradeoff(
+fn complexity_within_threshold_bound(
+    s: &Summary,
+    axes: &AxisDeltas,
+    new_complexity_symbols: usize,
+    cfg: &MmmConfig,
+) -> bool {
+    let cog_ok = s.function_metrics.cognitive_complexity.max <= cfg.thresholds.max_cognitive
+        || axes.complexity.cognitive_max <= 0;
+    let cyc_ok = s.function_metrics.cyclomatic_complexity.max <= cfg.thresholds.max_cyclomatic
+        || axes.complexity.cyclomatic_max <= 0;
+    axes.complexity.complexity_findings <= 0 && new_complexity_symbols == 0 && cog_ok && cyc_ok
+}
+
+fn evaluate_state_tradeoff(
     axes: &AxisDeltas,
     flags: &AxisEvalFlags,
-    new_fps: &NewFingerprintsByAxis,
+    complexity_ok: bool,
+    new_complexity_symbols: usize,
+    reasons: &mut Vec<String>,
+) -> DeltaDecision {
+    if !flags.cycles_regressed && complexity_ok {
+        let rule = if flags.coupling_regressed {
+            reasons.push(format!(
+                "Accepted State-priority trade-off (State > Coupling > Complexity > Code): State strictly improved; allowed acyclic coupling/code shift (edges {:+}, max_fan_out {:+}, sdp {:+}, lines {:+}, clones {:+}).",
+                axes.coupling.internal_edges,
+                axes.coupling.max_fan_out,
+                axes.coupling.sdp_violations,
+                axes.code.effective_lines_sum,
+                axes.code.clone_clusters
+            ));
+            "traded:state->coupling,complexity,code"
+        } else {
+            reasons.push(format!(
+                "Accepted State-priority trade-off (State > Coupling > Complexity > Code): State strictly improved while Complexity stayed within thresholds (lines {:+}, clones {:+}).",
+                axes.code.effective_lines_sum, axes.code.clone_clusters
+            ));
+            "traded:state->complexity,code"
+        };
+        return DeltaDecision {
+            accepted: true,
+            mirage: false,
+            rule: rule.into(),
+        };
+    }
+    let rule = match (flags.cycles_regressed, !complexity_ok) {
+        (true, true) => "rejected:state_tradeoff_cycle_and_complexity",
+        (true, false) => "rejected:state_tradeoff_cycle",
+        _ => "rejected:state_tradeoff_complexity",
+    };
+    reasons.push(format!(
+        "State improved, but guardrail rejected unbounded side effects: cycles_regressed={}, complexity_within_bound={} (cog_max {:+}, cyc_max {:+}, complexity_findings {:+}, new_complex_symbols={}).",
+        flags.cycles_regressed,
+        complexity_ok,
+        axes.complexity.cognitive_max,
+        axes.complexity.cyclomatic_max,
+        axes.complexity.complexity_findings,
+        new_complexity_symbols
+    ));
+    DeltaDecision {
+        accepted: false,
+        mirage: false,
+        rule: rule.into(),
+    }
+}
+
+fn evaluate_complexity_and_code_axes(
+    axes: &AxisDeltas,
+    flags: &AxisEvalFlags,
     mirage: bool,
     reasons: &mut Vec<String>,
 ) -> DeltaDecision {
-    let complexity_bounded = axes.complexity.cognitive_max <= 0
-        && axes.complexity.cyclomatic_max <= 0
-        && new_fps.complexity == 0;
-    let code_bounded =
-        axes.code.clone_clusters <= 0 && axes.code.cloned_functions <= 0 && new_fps.code == 0;
-
-    if !flags.complexity_regressed
-        && !flags.code_regressed
-        && new_fps.complexity == 0
-        && new_fps.code == 0
-    {
+    if flags.complexity_regressed {
+        reasons.push(format!(
+            "Complexity axis regressed without State/Coupling improvement (findings {:+}, cog_max {:+}, cyc_max {:+}, cog_sum {:+}, cyc_branches {:+}).",
+            axes.complexity.complexity_findings,
+            axes.complexity.cognitive_max,
+            axes.complexity.cyclomatic_max,
+            axes.complexity.cognitive_sum,
+            axes.complexity.cyclomatic_branch_sum
+        ));
         return DeltaDecision {
-            accepted: true,
-            mirage: false,
-            rule: "pareto".into(),
+            accepted: false,
+            mirage,
+            rule: "rejected:complexity_regression".into(),
         };
     }
-    if flags.state_improved && complexity_bounded && code_bounded {
-        reasons.push(
-            "Accepted bounded trade-off (State > Coupling > Complexity > Code): State strictly improved while Complexity/Code stayed within thresholds with zero new findings.".into(),
-        );
-        return DeltaDecision {
-            accepted: true,
-            mirage: false,
-            rule: "traded:state->complexity,code".into(),
-        };
-    }
-    if flags.coupling_improved && complexity_bounded && code_bounded {
-        reasons.push(
-            "Accepted bounded trade-off (State > Coupling > Complexity > Code): Coupling strictly improved while Complexity/Code stayed within thresholds with zero new findings.".into(),
-        );
-        return DeltaDecision {
-            accepted: true,
-            mirage: false,
-            rule: "traded:coupling->complexity,code".into(),
-        };
-    }
-    if flags.complexity_improved && code_bounded {
-        reasons.push(
-            "Accepted bounded trade-off (State > Coupling > Complexity > Code): Complexity strictly improved while Code stayed within thresholds with zero new findings.".into(),
-        );
+    if flags.complexity_improved {
+        reasons.push(format!(
+            "Accepted Complexity-priority trade-off (State > Coupling > Complexity > Code): Complexity strictly improved without State/Coupling regression; allowed Code/duplication increase (lines {:+}, clone_clusters {:+}, cloned_functions {:+}).",
+            axes.code.effective_lines_sum,
+            axes.code.clone_clusters,
+            axes.code.cloned_functions
+        ));
         return DeltaDecision {
             accepted: true,
             mirage: false,
             rule: "traded:complexity->code".into(),
         };
     }
-
-    let sample_note = if new_fps.samples.is_empty() {
-        String::new()
-    } else {
-        format!(" new_findings=[{}]", new_fps.samples.join(", "))
-    };
+    if flags.clone_regressed {
+        reasons.push(format!(
+            "Code clone regression without State/Coupling/Complexity improvement: clone_clusters {:+}, cloned_functions {:+}.",
+            axes.code.clone_clusters, axes.code.cloned_functions
+        ));
+        return DeltaDecision {
+            accepted: false,
+            mirage: false,
+            rule: "rejected:clone_regression".into(),
+        };
+    }
     reasons.push(format!(
-        "Unbounded lower-axis regression without higher-axis improvement: complexity(cog_sum {:+}, cog_max {:+}, cyc_max {:+}, new_fps={}), code(lines {:+}, new_fps={}).{}",
-        axes.complexity.cognitive_sum,
-        axes.complexity.cognitive_max,
-        axes.complexity.cyclomatic_max,
-        new_fps.complexity,
-        axes.code.effective_lines_sum,
-        new_fps.code,
-        sample_note
+        "Code axis regressed without higher-axis improvement (lines {:+}, code_findings {:+}).",
+        axes.code.effective_lines_sum, axes.code.code_findings
     ));
     DeltaDecision {
         accepted: false,
-        mirage,
-        rule: "rejected:unbounded_regression".into(),
+        mirage: false,
+        rule: "rejected:code_regression".into(),
     }
+}
+
+fn evaluate_lower_axes_after_state(
+    axes: &AxisDeltas,
+    flags: &AxisEvalFlags,
+    complexity_ok: bool,
+    mirage: bool,
+    reasons: &mut Vec<String>,
+) -> DeltaDecision {
+    if flags.coupling_regressed {
+        reasons.push(format!(
+            "Coupling axis regressed without State improvement (cycles {:+}, cycle_files {:+}, cross_layer {:+}, sdp {:+}, edges {:+}, max_fan_out {:+}).",
+            axes.coupling.dependency_cycles,
+            axes.coupling.dependency_cycle_files,
+            axes.coupling.cross_layer_cycles,
+            axes.coupling.sdp_violations,
+            axes.coupling.internal_edges,
+            axes.coupling.max_fan_out
+        ));
+        return DeltaDecision {
+            accepted: false,
+            mirage,
+            rule: "rejected:coupling_regression".into(),
+        };
+    }
+    if flags.coupling_improved {
+        if complexity_ok {
+            reasons.push(format!(
+                "Accepted Coupling-priority trade-off (State > Coupling > Complexity > Code): Coupling strictly improved while Complexity stayed within thresholds (cog_sum {:+}, lines {:+}, clones {:+}).",
+                axes.complexity.cognitive_sum,
+                axes.code.effective_lines_sum,
+                axes.code.clone_clusters
+            ));
+            return DeltaDecision {
+                accepted: true,
+                mirage: false,
+                rule: "traded:coupling->complexity,code".into(),
+            };
+        }
+        reasons.push(format!(
+            "Coupling improved, but Complexity exceeded threshold guardrails (cog_max {:+}, cyc_max {:+}, complexity_findings {:+}).",
+            axes.complexity.cognitive_max,
+            axes.complexity.cyclomatic_max,
+            axes.complexity.complexity_findings
+        ));
+        return DeltaDecision {
+            accepted: false,
+            mirage: false,
+            rule: "rejected:unbounded_regression".into(),
+        };
+    }
+    evaluate_complexity_and_code_axes(axes, flags, mirage, reasons)
+}
+
+struct VerifyGateContext<'a> {
+    cfg: &'a MmmConfig,
+    cur_config_hash: &'a str,
+    cur_use_git: bool,
 }
 
 fn evaluate_baseline_delta(
@@ -1195,7 +1494,7 @@ fn evaluate_baseline_delta(
     b: &BaselineSnapshot,
     d: &MetricDelta,
     current_findings: &[Finding],
-    cur_config_hash: &str,
+    ctx: &VerifyGateContext<'_>,
     reasons: &mut Vec<String>,
 ) -> DeltaDecision {
     let Some(axes) = d.axes.as_ref() else {
@@ -1205,8 +1504,7 @@ fn evaluate_baseline_delta(
             rule: "pareto".into(),
         };
     };
-    let cur_catalog_hash = rule_catalog_hash_hex();
-    if !check_baseline_integrity(b, cur_config_hash, &cur_catalog_hash, axes, reasons) {
+    if !check_baseline_integrity(b, ctx.cur_config_hash, ctx.cur_use_git, axes, reasons) {
         return DeltaDecision {
             accepted: false,
             mirage: false,
@@ -1214,19 +1512,16 @@ fn evaluate_baseline_delta(
         };
     }
 
-    let ignore_state_fps = b.state_metrics.is_none();
-    let new_fps =
-        diff_fingerprints_by_axis(&b.finding_fingerprints, current_findings, ignore_state_fps);
-    let flags = AxisEvalFlags::from_deltas(d, axes);
-    let mirage = flags.is_modular_mirage(&new_fps);
+    let has_v3 = b.schema_version >= 3;
+    let (new_correctness, new_complexity_symbols) =
+        count_new_guarded_findings(&b.finding_fingerprints, current_findings);
+    let flags = AxisEvalFlags::from_deltas(d, axes, has_v3);
+    let mirage = flags.is_modular_mirage();
 
-    if d.error_or_critical_findings > 0 || new_fps.correctness > 0 {
+    if new_correctness > 0 {
         reasons.push(format!(
-            "Hard gate failed: error/critical delta {:+} (baseline {} -> current {}), new correctness findings={}.",
-            d.error_or_critical_findings,
-            err_crit_count(&b.by_severity),
-            err_crit_count(&s.by_severity),
-            new_fps.correctness
+            "Hard gate failed: {} new correctness finding(s) (parse-error / ai-slop-stub).",
+            new_correctness
         ));
         return DeltaDecision {
             accepted: false,
@@ -1234,50 +1529,57 @@ fn evaluate_baseline_delta(
             rule: "rejected:hard_gate".into(),
         };
     }
-    if flags.state_regressed || new_fps.state > 0 {
-        reasons.push(format!(
-            "State axis regressed (new state findings={}); State is the highest priority axis and cannot be traded for lower-axis reductions.",
-            new_fps.state
-        ));
+    if !flags.state_regressed
+        && !flags.coupling_regressed
+        && !flags.complexity_regressed
+        && !flags.code_regressed
+        && new_complexity_symbols == 0
+    {
+        return DeltaDecision {
+            accepted: true,
+            mirage: false,
+            rule: "pareto".into(),
+        };
+    }
+    if flags.state_regressed {
+        reasons.push(
+            "State axis regressed; State is the highest priority axis and cannot be traded for lower-axis reductions.".into(),
+        );
         return DeltaDecision {
             accepted: false,
             mirage,
             rule: "rejected:state_regression".into(),
         };
     }
-    if flags.coupling_regressed || new_fps.coupling > 0 {
-        reasons.push(format!(
-            "Coupling axis regressed (cycles {:+}, cross_layer {:+}, pkg_cycles {:+}, sdp {:+}, new coupling findings={}).",
-            axes.coupling.dependency_cycles,
-            axes.coupling.cross_layer_cycles,
-            axes.coupling.package_cycles_count,
-            axes.coupling.sdp_violations,
-            new_fps.coupling
-        ));
-        return DeltaDecision {
-            accepted: false,
-            mirage,
-            rule: "rejected:coupling_regression".into(),
-        };
-    }
-    if flags.clone_regressed {
-        reasons.push(format!(
-            "Modular Mirage clone regression: clone_clusters {:+}, cloned_functions {:+}.",
-            axes.code.clone_clusters, axes.code.cloned_functions
-        ));
-        return DeltaDecision {
-            accepted: false,
-            mirage,
-            rule: "rejected:clone_regression".into(),
-        };
-    }
 
-    evaluate_bounded_tradeoff(axes, &flags, &new_fps, mirage, reasons)
+    let complexity_ok = complexity_within_threshold_bound(s, axes, new_complexity_symbols, ctx.cfg);
+    if flags.state_improved {
+        return evaluate_state_tradeoff(
+            axes,
+            &flags,
+            complexity_ok,
+            new_complexity_symbols,
+            reasons,
+        );
+    }
+    if !flags.coupling_regressed && !flags.coupling_improved && new_complexity_symbols > 0 {
+        reasons.push(format!(
+            "Complexity axis introduced {new_complexity_symbols} new threshold-exceeding symbol(s) without State/Coupling improvement."
+        ));
+        return DeltaDecision {
+            accepted: false,
+            mirage,
+            rule: "rejected:complexity_regression".into(),
+        };
+    }
+    evaluate_lower_axes_after_state(axes, &flags, complexity_ok, mirage, reasons)
 }
 
 fn build_verify_next_actions(
     accepted: bool,
     test_passed: bool,
+    decision_rule: &str,
+    legacy_baseline: bool,
     total_findings: usize,
     target_str: &str,
     log_path: &str,
@@ -1294,11 +1596,13 @@ fn build_verify_next_actions(
             next_actions.push(NextAction {
                 id: "next_refactor_target".into(),
                 command: format!("mmm check {target_str} --limit 10"),
-                reason: "Pick the next highest-severity finding to improve.".into(),
+                reason: "Pick the next highest-priority finding (ordered State > Coupling > Complexity > Code) to improve.".into(),
                 params: BTreeMap::new(),
             });
         }
-    } else if !test_passed {
+        return next_actions;
+    }
+    if !test_passed {
         let mut params = BTreeMap::new();
         params.insert(
             "log_path".into(),
@@ -1315,11 +1619,42 @@ fn build_verify_next_actions(
             reason: "Read full test failure log, fix the regression, and re-run mmm verify.".into(),
             params,
         });
-    } else {
+        return next_actions;
+    }
+    if decision_rule == "rejected:integrity" {
         next_actions.push(NextAction {
-            id: "inspect_macro_regression".into(),
-            command: format!("mmm check {target_str} --layer macro"),
-            reason: "Inspect newly introduced cross-file Modular Mirage or state findings before re-verifying.".into(),
+            id: "refresh_baseline_after_config_change".into(),
+            command: format!("mmm snapshot {target_str}"),
+            reason: "Re-capture baseline only if config/--no-git changes were intentional, or remove added inline suppressions.".into(),
+            params: BTreeMap::new(),
+        });
+        return next_actions;
+    }
+    let axes: &[&str] = match decision_rule {
+        "rejected:state_regression" => &["state"],
+        "rejected:coupling_regression" | "rejected:state_tradeoff_cycle" => &["coupling"],
+        "rejected:state_tradeoff_cycle_and_complexity" => &["coupling", "complexity"],
+        "rejected:complexity_regression"
+        | "rejected:unbounded_regression"
+        | "rejected:state_tradeoff_complexity" => &["complexity"],
+        "rejected:clone_regression" | "rejected:code_regression" => &["code"],
+        _ => &["correctness"],
+    };
+    for &axis in axes {
+        next_actions.push(NextAction {
+            id: format!("inspect_{axis}_regression"),
+            command: format!("mmm check {target_str} --axis {axis}"),
+            reason: format!(
+                "Inspect {axis}-axis findings related to '{decision_rule}' before re-verifying."
+            ),
+            params: BTreeMap::new(),
+        });
+    }
+    if legacy_baseline {
+        next_actions.push(NextAction {
+            id: "upgrade_baseline_schema".into(),
+            command: format!("mmm snapshot {target_str}"),
+            reason: "Baseline uses a pre-v3 schema; re-snapshot once ready to enable full v3 coupling/state metrics.".into(),
             params: BTreeMap::new(),
         });
     }
@@ -1339,7 +1674,7 @@ fn evaluate_verify_outcome(
     analysis: &AnalysisResult,
     baseline_snap: Option<&BaselineSnapshot>,
     baseline_path: &Path,
-    cur_config_hash: &str,
+    ctx: &VerifyGateContext<'_>,
 ) -> VerifyOutcome {
     let summary = &analysis.summary;
     let mut reasons = Vec::new();
@@ -1371,7 +1706,7 @@ fn evaluate_verify_outcome(
             b,
             &d,
             &analysis.all_findings,
-            cur_config_hash,
+            ctx,
             &mut reasons,
         );
         if accepted {
@@ -1388,11 +1723,18 @@ fn evaluate_verify_outcome(
 
     if baseline_snap.is_none() {
         reasons.push(format!(
-            "No baseline found at '{}'; evaluated test gate and syntax gate only. Run `mmm snapshot` to enable exact-delta gating.",
+            "No baseline found at '{}'; evaluated test gate and syntax gate only (4-axis deltas not evaluated). Run `mmm snapshot` to enable exact-delta gating.",
             baseline_path.display()
         ));
-    } else if accepted {
-        reasons.push("Tests passed and State > Coupling > Complexity > Code dominance gate accepted the change.".into());
+    } else {
+        if !summary.state_metrics.applicable {
+            reasons.push(
+                "Scope note: in-memory State axis is unmeasured for non-Ruby files (evaluated Coupling, Complexity, and Code only); DB/persistent state is out of scope.".into(),
+            );
+        }
+        if accepted {
+            reasons.push("Tests passed and asymmetric State > Coupling > Complexity > Code guardrail accepted the change (DB/persistent state is out of scope).".into());
+        }
     }
 
     VerifyOutcome {
@@ -1438,6 +1780,53 @@ fn emit_verify_report(report: &VerifyReport, human: bool, accepted: bool) -> Exi
     ExitCode::SUCCESS
 }
 
+fn assemble_verify_report(
+    path: &Path,
+    outcome: VerifyOutcome,
+    test_gate: VerifyCommandResult,
+    analysis: AnalysisResult,
+    baseline_snap: Option<BaselineSnapshot>,
+) -> VerifyReport {
+    let decision = if outcome.accepted { "ACCEPT" } else { "REJECT" }.to_string();
+    let target_str = path.to_string_lossy().to_string();
+    let log_path = test_gate.log_path.clone();
+    let legacy_baseline = baseline_snap
+        .as_ref()
+        .is_some_and(|b| b.schema_version < BASELINE_SCHEMA_VERSION);
+    let next_actions = build_verify_next_actions(
+        outcome.accepted,
+        test_gate.passed,
+        &outcome.decision_rule,
+        legacy_baseline,
+        analysis.summary.total_findings,
+        &target_str,
+        &log_path,
+    );
+    let tail_summary = format_verify_tail_summary(
+        &decision,
+        &outcome.decision_rule,
+        test_gate.exit_code,
+        &analysis.summary,
+        &log_path,
+    );
+    let remaining_findings = analysis.summary.total_findings;
+    VerifyReport {
+        tool: TOOL_NAME.into(),
+        version: TOOL_VERSION.into(),
+        decision,
+        decision_rule: Some(outcome.decision_rule),
+        reasons: outcome.reasons,
+        modular_mirage_regression_detected: outcome.mirage_regression_detected,
+        test_gate,
+        current_summary: analysis.summary,
+        baseline: baseline_snap,
+        delta: outcome.delta,
+        remaining_findings,
+        next_actions,
+        tail_summary,
+    }
+}
+
 fn run_verify(
     path: PathBuf,
     verify_cmd: String,
@@ -1469,6 +1858,7 @@ fn run_verify(
         }
     };
 
+    let cfg_ref = loaded_cfg.config.clone();
     let test_gate = execute_verify_command(&base_dir, &verify_cmd);
     let opts = default_analysis_options(loaded_cfg.config, use_git);
     let analysis = match run_analysis(&path, &opts) {
@@ -1479,49 +1869,21 @@ fn run_verify(
         }
     };
 
+    let gate_ctx = VerifyGateContext {
+        cfg: &cfg_ref,
+        cur_config_hash: &cur_config_hash,
+        cur_use_git: use_git,
+    };
     let outcome = evaluate_verify_outcome(
         &test_gate,
         &analysis,
         baseline_snap.as_ref(),
         &baseline_path,
-        &cur_config_hash,
+        &gate_ctx,
     );
-    let decision = if outcome.accepted { "ACCEPT" } else { "REJECT" }.to_string();
-    let target_str = path.to_string_lossy().to_string();
-    let log_path = test_gate.log_path.clone();
-    let next_actions = build_verify_next_actions(
-        outcome.accepted,
-        test_gate.passed,
-        analysis.summary.total_findings,
-        &target_str,
-        &log_path,
-    );
-    let tail_summary = format_verify_tail_summary(
-        &decision,
-        &outcome.decision_rule,
-        test_gate.exit_code,
-        &analysis.summary,
-        &log_path,
-    );
-
-    let remaining_findings = analysis.summary.total_findings;
-    let report = VerifyReport {
-        tool: TOOL_NAME.into(),
-        version: TOOL_VERSION.into(),
-        decision,
-        decision_rule: Some(outcome.decision_rule),
-        reasons: outcome.reasons,
-        modular_mirage_regression_detected: outcome.mirage_regression_detected,
-        test_gate,
-        current_summary: analysis.summary,
-        baseline: baseline_snap,
-        delta: outcome.delta,
-        remaining_findings,
-        next_actions,
-        tail_summary,
-    };
-
-    emit_verify_report(&report, human, outcome.accepted)
+    let accepted = outcome.accepted;
+    let report = assemble_verify_report(&path, outcome, test_gate, analysis, baseline_snap);
+    emit_verify_report(&report, human, accepted)
 }
 
 fn emit_cli_error(message: &str, fix: &str) {

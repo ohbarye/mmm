@@ -4,7 +4,7 @@ This document captures the current state, key design decisions, and prioritized 
 
 ---
 
-## 1. Current State (v0.2.0)
+## 1. Current State (v0.3.0)
 
 - **Core Architecture**: Single-binary Rust CLI (`mmm-cli` crate, `mmm` binary, `mmm` library).
   - **Ruby (first-class)**: 2-pass official **Ruby Prism** (`ruby-prism` 2.x) + [`cccc-rb`](https://github.com/moznion/cccc) (`cccc-core`) integration.
@@ -18,12 +18,12 @@ This document captures the current state, key design decisions, and prioritized 
 - **Agent-First CLI & Tooling**:
   - JSON default (`--compact`, `--human`, `--format simple|jsonl|sarif`), `--limit`/`--offset`, `-C <lines>`, `--diff [BASE]` (`summary.diff`), `--fail-on <severity>` gate, grounded `summary.function_metrics` distributions (`sum`/`mean`/`median`/`p90`/`p95`/`max` + `cyclomatic_branch_sum`), `summary.graph_metrics`, `summary.state_metrics` (with `rails.persistence_callback_registrations`), `summary.by_axis`, HATEOAS `next_actions`, `mmm schema`, `mmm skill`. Zero arbitrary synthetic scores or letter grades.
   - Read-only `mmm check` (never creates `.mmm/` inside target repos).
-  - `mmm snapshot` (baseline schema v2) + `mmm verify --verify-cmd` bounded Pareto dominance retention gate (`State > Coupling > Complexity > Code`) with anti-gaming integrity checks (`config_hash`, `suppressed_findings <= baseline`, multiset fingerprint diff, exit `1` on corrupt baseline, graceful v0.1.0 baseline compatibility).
-  - Rayon parallelism (`-j`) + content-hash cache (`--cache`, schema v7), auto-discovered `mmm.toml` / `.mmm.toml`, `[rules]` severity overrides, inline `# mmm-ignore`.
+  - `mmm snapshot` (baseline schema v3) + `mmm verify --verify-cmd` asymmetric `State > Coupling > Complexity > Code` guardrail (allows State↓ with acyclic Coupling/Code shift, Coupling↓ with threshold-bounded Complexity/Code, Complexity↓ with duplication/Code increase; rejects lower-axis-only regressions, SCC-merge gaming via participating file/package counts, config/suppression tampering, and corrupt baseline JSON; DB/persistent state explicitly out of scope; graceful v1/v2 baseline compatibility).
+  - Rayon parallelism (`-j`) + content-hash cache (`--cache`, schema v9), auto-discovered `mmm.toml` / `.mmm.toml`, `[rules]` severity overrides, inline `# mmm-ignore`, `--axis` filtering, and `Correctness > State > Coupling > Complexity > Code` finding sort order.
 - **CI / Release Automation**:
   - `.github/workflows/ci.yml`: Runs `cargo clippy --all-targets -- -D warnings`, `cargo test --locked`, and `cargo build --release --locked` on Ubuntu + macOS.
   - `.github/workflows/release.yml`: Tag push (`v*`) builds and publishes prebuilt archives (`aarch64-apple-darwin`, `x86_64-unknown-linux-gnu`, `aarch64-unknown-linux-gnu`) + `SHA256SUMS.txt` to GitHub Releases.
-- **Test Status**: 16/16 integration tests passing in `tests/integration.rs` with zero compiler and clippy warnings.
+- **Test Status**: 19/19 integration tests passing in `tests/integration.rs` with zero compiler and clippy warnings.
 
 ---
 

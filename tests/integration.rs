@@ -1602,6 +1602,854 @@ end
     assert!(lv["delta"]["axes"]["state"].is_null());
 }
 
+#[test]
+fn check_prioritizes_axes_and_filters_by_axis_with_field_flows() {
+    let dir = TempDir::new().unwrap();
+    let root = dir.path();
+    fs::create_dir_all(root.join("app/services")).unwrap();
+    fs::create_dir_all(root.join("app/jobs")).unwrap();
+
+    // 1. State (shared + instance with clear writers/readers)
+    fs::write(
+        root.join("app/services/stateful_billing.rb"),
+        r#"class StatefulBilling
+  def initialize(items)
+    @items = items
+  end
+
+  def run
+    $BILLING_AUDIT = :started
+    compute_subtotal
+    format_invoice
+  end
+
+  private
+
+  def compute_subtotal
+    @subtotal = @items.sum
+    @notes = []
+    @notes << :computed
+  end
+
+  def format_invoice
+    [@subtotal, @notes.size]
+  end
+end
+"#,
+    )
+    .unwrap();
+
+    // 2. Coupling (cross-layer cycle: job <-> service)
+    fs::write(
+        root.join("app/jobs/sync_job.rb"),
+        r#"class SyncJob
+  def perform
+    SyncService.new.call
+  end
+end
+"#,
+    )
+    .unwrap();
+    fs::write(
+        root.join("app/services/sync_service.rb"),
+        r#"class SyncService
+  def call
+    SyncJob.new.perform
+  end
+end
+"#,
+    )
+    .unwrap();
+
+    // 3. Complexity (high cognitive complexity -> Error severity) + Code (exact cross-file clone)
+    let clone_body = r#"  def shared_formula(a, b, c)
+    x = a + b
+    y = b + c
+    z = x * y
+    w = z + a
+    u = w - b
+    v = u + c
+    r = v * 2
+    r + x + y
+  end"#;
+    fs::write(
+        root.join("app/services/complex_a.rb"),
+        format!(
+            r#"class ComplexA
+  def gnarly(a, b, c, d, e, f)
+    acc = 0
+    if a
+      if b
+        if c
+          if d
+            if e
+              acc += 1 if f
+              acc += 2 if a
+              acc += 3 if b
+            end
+          end
+        end
+      end
+    end
+    acc
+  end
+
+{clone_body}
+end
+"#
+        ),
+    )
+    .unwrap();
+    fs::write(
+        root.join("app/services/complex_b.rb"),
+        format!("class ComplexB\n{clone_body}\nend\n"),
+    )
+    .unwrap();
+
+    let out = run_mmm(&[
+        "check",
+        root.to_str().unwrap(),
+        "--no-git",
+        "--lang",
+        "ruby",
+        "--limit",
+        "100",
+    ]);
+    assert!(out.status.success());
+    let v: serde_json::Value = serde_json::from_slice(&out.stdout).unwrap();
+    let findings = v["findings"].as_array().unwrap();
+
+    // Axis order MUST be strictly monotonic: state -> coupling -> complexity -> code
+    let axis_rank = |a: &str| match a {
+        "correctness" => 5,
+        "state" => 4,
+        "coupling" => 3,
+        "complexity" => 2,
+        "code" => 1,
+        _ => 0,
+    };
+    let ranks: Vec<u8> = findings
+        .iter()
+        .map(|f| axis_rank(f["axis"].as_str().unwrap()))
+        .collect();
+    assert!(
+        ranks.windows(2).all(|w| w[0] >= w[1]),
+        "findings must be ordered Correctness > State > Coupling > Complexity > Code, got axes: {:?}",
+        findings
+            .iter()
+            .map(|f| (f["axis"].as_str(), f["rule_id"].as_str(), f["severity"].as_str()))
+            .collect::<Vec<_>>()
+    );
+    assert_eq!(findings[0]["axis"], "state");
+
+    // Clone severity MUST be warning/info (never error), with conditional fix_hint
+    let clone_f = findings
+        .iter()
+        .find(|f| f["rule_id"] == "cross-file-duplicate-ast")
+        .expect("expected clone finding");
+    assert_eq!(clone_f["severity"], "warning");
+    assert!(
+        clone_f["fix_hint"]
+            .as_str()
+            .unwrap()
+            .contains("ONLY if doing so does not increase State, Coupling, or Complexity")
+    );
+
+    // Instance state finding MUST expose exact per-field writers & readers in metrics.field_flows
+    let inst_f = findings
+        .iter()
+        .find(|f| f["rule_id"] == "mutable-instance-state")
+        .expect("expected mutable-instance-state");
+    let flows = inst_f["metrics"]["field_flows"].as_array().unwrap();
+    let sub_flow = flows
+        .iter()
+        .find(|ff| ff["field"] == "@subtotal")
+        .expect("expected @subtotal flow");
+    assert_eq!(sub_flow["writers"], serde_json::json!(["compute_subtotal"]));
+    assert_eq!(sub_flow["readers"], serde_json::json!(["format_invoice"]));
+
+    // next_actions MUST prioritize --axis state
+    let actions = v["next_actions"].as_array().unwrap();
+    assert!(
+        actions.iter().any(|a| a["id"] == "focus_state_axis"),
+        "expected focus_state_axis next action, got: {actions:?}"
+    );
+
+    // --axis state filter returns ONLY state findings
+    let state_out = run_mmm(&[
+        "check",
+        root.to_str().unwrap(),
+        "--no-git",
+        "--lang",
+        "ruby",
+        "--axis",
+        "state",
+    ]);
+    assert!(state_out.status.success());
+    let sv: serde_json::Value = serde_json::from_slice(&state_out.stdout).unwrap();
+    let sf = sv["findings"].as_array().unwrap();
+    assert_eq!(sf.len(), 2);
+    assert!(sf.iter().all(|f| f["axis"] == "state"));
+}
+
+#[test]
+fn verify_policy_a_article_tradeoffs_and_guardrails() {
+    // --- Scenario 1A: Rule 1 (State↓, Acyclic Coupling↑ / Queue isolation) -> ACCEPT ---
+    {
+        let dir = TempDir::new().unwrap();
+        let root = dir.path();
+        fs::create_dir_all(root.join("app/services")).unwrap();
+
+        fs::write(
+            root.join("app/services/order_processor.rb"),
+            r#"class OrderProcessor
+  def initialize
+    @queue = []
+    @total = 0
+    @errors = []
+  end
+
+  def enqueue(item)
+    @queue << item
+    @total = @total + item
+  end
+
+  def drain
+    item = @queue.shift
+    @errors << :empty if item.nil?
+    item
+  end
+
+  def summary
+    [@total, @errors]
+  end
+end
+"#,
+        )
+        .unwrap();
+
+        assert!(run_mmm(&["snapshot", root.to_str().unwrap(), "--no-git"]).status.success());
+
+        // Move @queue out to dedicated JobQueue (max_cross_method_fields_per_class: 3 -> 2, internal_edges: 0 -> 1)
+        fs::write(
+            root.join("app/services/job_queue.rb"),
+            r#"class JobQueue
+  def initialize
+    @items = []
+  end
+
+  def enqueue(item)
+    @items << item
+  end
+
+  def dequeue
+    @items.shift
+  end
+end
+"#,
+        )
+        .unwrap();
+        fs::write(
+            root.join("app/services/order_processor.rb"),
+            r#"class OrderProcessor
+  def initialize(queue = JobQueue.new)
+    @queue = queue
+    @total = 0
+    @errors = []
+  end
+
+  def enqueue(item)
+    @queue.enqueue(item)
+    @total = @total + item
+  end
+
+  def drain
+    item = @queue.dequeue
+    @errors << :empty if item.nil?
+    item
+  end
+
+  def summary
+    [@total, @errors]
+  end
+end
+"#,
+        )
+        .unwrap();
+
+        let res = run_mmm(&["verify", root.to_str().unwrap(), "--no-git", "--verify-cmd", "true"]);
+        assert!(
+            res.status.success(),
+            "Rule 1 queue isolation must ACCEPT, stdout={}",
+            String::from_utf8_lossy(&res.stdout)
+        );
+        let v: serde_json::Value = serde_json::from_slice(&res.stdout).unwrap();
+        assert_eq!(v["decision"], "ACCEPT");
+        assert_eq!(v["decision_rule"], "traded:state->coupling,complexity,code");
+        assert_eq!(
+            v["delta"]["axes"]["state"]["max_cross_method_fields_per_class"],
+            -1
+        );
+        assert!(v["delta"]["axes"]["coupling"]["internal_edges"].as_i64().unwrap() > 0);
+    }
+
+    // --- Scenario 1B: State visibility demotion ($global -> @ivar) -> ACCEPT ---
+    {
+        let dir = TempDir::new().unwrap();
+        let root = dir.path();
+        fs::create_dir_all(root.join("app/services")).unwrap();
+
+        fs::write(
+            root.join("app/services/counter.rb"),
+            r#"class Counter
+  def bump(n)
+    $GLOBAL_VAL = ($GLOBAL_VAL || 0) + n
+  end
+
+  def current
+    $GLOBAL_VAL
+  end
+end
+"#,
+        )
+        .unwrap();
+        assert!(run_mmm(&["snapshot", root.to_str().unwrap(), "--no-git"]).status.success());
+
+        fs::write(
+            root.join("app/services/counter.rb"),
+            r#"class Counter
+  def initialize
+    @val = 0
+  end
+
+  def bump(n)
+    @val = @val + n
+  end
+
+  def current
+    @val
+  end
+end
+"#,
+        )
+        .unwrap();
+        let res = run_mmm(&["verify", root.to_str().unwrap(), "--no-git", "--verify-cmd", "true"]);
+        assert!(
+            res.status.success(),
+            "Demoting $global to @ivar must ACCEPT, stdout={}",
+            String::from_utf8_lossy(&res.stdout)
+        );
+        let v: serde_json::Value = serde_json::from_slice(&res.stdout).unwrap();
+        assert_eq!(v["decision"], "ACCEPT");
+        assert!(v["delta"]["axes"]["state"]["shared_write_sites"].as_i64().unwrap() < 0);
+    }
+
+    // --- Scenario 2: Rule 2 (Coupling↓, modest Complexity/Code↑ within threshold) -> ACCEPT ---
+    {
+        let dir = TempDir::new().unwrap();
+        let root = dir.path();
+        fs::create_dir_all(root.join("app/services")).unwrap();
+        fs::create_dir_all(root.join("app/jobs")).unwrap();
+
+        fs::write(
+            root.join("app/jobs/dispatch_job.rb"),
+            r#"class DispatchJob
+  def perform(flag)
+    DispatchService.new.run(flag)
+  end
+end
+"#,
+        )
+        .unwrap();
+        fs::write(
+            root.join("app/services/dispatch_service.rb"),
+            r#"class DispatchService
+  def run(flag)
+    return DispatchJob.new.perform(false) if flag
+    :done
+  end
+end
+"#,
+        )
+        .unwrap();
+        assert!(run_mmm(&["snapshot", root.to_str().unwrap(), "--no-git"]).status.success());
+
+        // Break cycle by handling retry locally (adds modest branching below threshold)
+        fs::write(
+            root.join("app/services/dispatch_service.rb"),
+            r#"class DispatchService
+  def run(flag)
+    if flag
+      step_one = :retry
+      step_one == :retry ? :retried : :done
+    else
+      :done
+    end
+  end
+end
+"#,
+        )
+        .unwrap();
+        let res = run_mmm(&["verify", root.to_str().unwrap(), "--no-git", "--verify-cmd", "true"]);
+        assert!(
+            res.status.success(),
+            "Rule 2 cycle break with modest complexity increase must ACCEPT, stdout={}",
+            String::from_utf8_lossy(&res.stdout)
+        );
+        let v: serde_json::Value = serde_json::from_slice(&res.stdout).unwrap();
+        assert_eq!(v["decision"], "ACCEPT");
+        assert_eq!(v["decision_rule"], "traded:coupling->complexity,code");
+        assert!(v["delta"]["axes"]["coupling"]["dependency_cycle_files"].as_i64().unwrap() < 0);
+    }
+
+    // --- Scenario 3: Rule 3 (Sandi Metz Wrong Abstraction: Complexity↓, Clone/Code↑) -> ACCEPT ---
+    {
+        let dir = TempDir::new().unwrap();
+        let root = dir.path();
+        fs::create_dir_all(root.join("app/services")).unwrap();
+
+        fs::write(
+            root.join("app/services/report_a.rb"),
+            r#"class ReportA
+  def compute(mode, a, b, c, d, e)
+    res = a + b
+    if mode == :a
+      if a > 0
+        if b > 0
+          res += c if d
+          res += d if e
+        end
+      end
+    elsif mode == :b
+      if c > 0
+        if d > 0
+          res += a if e
+          res += b if a > 1
+        end
+      end
+    end
+    res + b + c
+  end
+end
+"#,
+        )
+        .unwrap();
+        assert!(run_mmm(&["snapshot", root.to_str().unwrap(), "--no-git"]).status.success());
+
+        // Un-abstract into two clean, duplicated use-case files -> Complexity drops sharply, 1 clone cluster appears
+        let simple_dup = r#"  def compute(a, b, c)
+    x = a + b
+    y = b + c
+    z = x * y
+    w = z + a
+    u = w - b
+    v = u + c
+    r = v * 2
+    r + x + y
+  end"#;
+        fs::write(
+            root.join("app/services/report_a.rb"),
+            format!("class ReportA\n{simple_dup}\nend\n"),
+        )
+        .unwrap();
+        fs::write(
+            root.join("app/services/report_b.rb"),
+            format!("class ReportB\n{simple_dup}\nend\n"),
+        )
+        .unwrap();
+
+        let res = run_mmm(&["verify", root.to_str().unwrap(), "--no-git", "--verify-cmd", "true"]);
+        assert!(
+            res.status.success(),
+            "Rule 3 complexity-reducing duplication must ACCEPT, stdout={}",
+            String::from_utf8_lossy(&res.stdout)
+        );
+        let v: serde_json::Value = serde_json::from_slice(&res.stdout).unwrap();
+        assert_eq!(v["decision"], "ACCEPT");
+        assert_eq!(v["decision_rule"], "traded:complexity->code");
+        assert!(v["delta"]["axes"]["complexity"]["cognitive_sum"].as_i64().unwrap() < 0);
+        assert!(v["delta"]["axes"]["code"]["clone_clusters"].as_i64().unwrap() > 0);
+    }
+
+    // --- Scenario 4A: Unjustified copy-paste clone (no higher-axis improvement) -> REJECT ---
+    {
+        let dir = TempDir::new().unwrap();
+        let root = dir.path();
+        fs::create_dir_all(root.join("app/services")).unwrap();
+
+        let body = r#"  def calc(a, b, c)
+    x = a + b
+    y = b + c
+    z = x * y
+    w = z + a
+    u = w - b
+    v = u + c
+    r = v * 2
+    r + x + y
+  end"#;
+        fs::write(
+            root.join("app/services/one.rb"),
+            format!("class One\n{body}\nend\n"),
+        )
+        .unwrap();
+        assert!(run_mmm(&["snapshot", root.to_str().unwrap(), "--no-git"]).status.success());
+
+        // Copy-paste into two.rb without improving State, Coupling, or Complexity
+        fs::write(
+            root.join("app/services/two.rb"),
+            format!("class Two\n{body}\nend\n"),
+        )
+        .unwrap();
+        let res = run_mmm(&["verify", root.to_str().unwrap(), "--no-git", "--verify-cmd", "true"]);
+        assert_eq!(res.status.code(), Some(2));
+        let v: serde_json::Value = serde_json::from_slice(&res.stdout).unwrap();
+        assert_eq!(v["decision"], "REJECT");
+        assert_eq!(v["decision_rule"], "rejected:clone_regression");
+        assert!(v["next_actions"][0]["command"].as_str().unwrap().contains("--axis code"));
+    }
+
+    // --- Scenario 4B: Rule 4 (DRYing code by adding acyclic Coupling) -> REJECT ---
+    {
+        let dir = TempDir::new().unwrap();
+        let root = dir.path();
+        fs::create_dir_all(root.join("app/services")).unwrap();
+
+        let body = r#"  def calc(a, b, c)
+    x = a + b
+    y = b + c
+    z = x * y
+    w = z + a
+    u = w - b
+    v = u + c
+    r = v * 2
+    r + x + y
+  end"#;
+        fs::write(
+            root.join("app/services/one.rb"),
+            format!("class One\n{body}\nend\n"),
+        )
+        .unwrap();
+        fs::write(
+            root.join("app/services/two.rb"),
+            format!("class Two\n{body}\nend\n"),
+        )
+        .unwrap();
+        assert!(run_mmm(&["snapshot", root.to_str().unwrap(), "--no-git"]).status.success());
+
+        // Deduplicate into SharedCalc (Code↓, Coupling internal_edges 0 -> 2, max_fan_out 0 -> 1)
+        fs::write(
+            root.join("app/services/shared_calc.rb"),
+            format!("class SharedCalc\n{body}\nend\n"),
+        )
+        .unwrap();
+        fs::write(
+            root.join("app/services/one.rb"),
+            "class One\n  def calc(a, b, c)\n    SharedCalc.new.calc(a, b, c)\n  end\nend\n",
+        )
+        .unwrap();
+        fs::write(
+            root.join("app/services/two.rb"),
+            "class Two\n  def calc(a, b, c)\n    SharedCalc.new.calc(a, b, c)\n  end\nend\n",
+        )
+        .unwrap();
+        let res = run_mmm(&["verify", root.to_str().unwrap(), "--no-git", "--verify-cmd", "true"]);
+        assert_eq!(res.status.code(), Some(2));
+        let v: serde_json::Value = serde_json::from_slice(&res.stdout).unwrap();
+        assert_eq!(v["decision"], "REJECT");
+        assert_eq!(v["decision_rule"], "rejected:coupling_regression");
+        assert_eq!(v["modular_mirage_regression_detected"], true);
+        assert!(v["next_actions"][0]["command"].as_str().unwrap().contains("--axis coupling"));
+    }
+
+    // --- Scenario 5: SCC-merge anti-gaming (2x 2-file SCCs -> 1x 4-file SCC) -> REJECT ---
+    {
+        let dir = TempDir::new().unwrap();
+        let root = dir.path();
+        fs::create_dir_all(root.join("app/services")).unwrap();
+
+        fs::write(root.join("app/services/alpha.rb"), "class Alpha\n  def run; Beta.new; end\nend\n").unwrap();
+        fs::write(root.join("app/services/beta.rb"), "class Beta\n  def run; Alpha.new; end\nend\n").unwrap();
+        fs::write(root.join("app/services/gamma.rb"), "class Gamma\n  def run; Delta.new; end\nend\n").unwrap();
+        fs::write(root.join("app/services/delta.rb"), "class Delta\n  def run; Gamma.new; end\nend\n").unwrap();
+        assert!(run_mmm(&["snapshot", root.to_str().unwrap(), "--no-git"]).status.success());
+
+        // Merge both 2-file SCCs into one 4-file SCC: dependency_cycles 2->1, dependency_cycle_files 4->4, edges 4->6
+        fs::write(root.join("app/services/beta.rb"), "class Beta\n  def run; Alpha.new; Gamma.new; end\nend\n").unwrap();
+        fs::write(root.join("app/services/delta.rb"), "class Delta\n  def run; Gamma.new; Alpha.new; end\nend\n").unwrap();
+        let res = run_mmm(&["verify", root.to_str().unwrap(), "--no-git", "--verify-cmd", "true"]);
+        assert_eq!(res.status.code(), Some(2));
+        let v: serde_json::Value = serde_json::from_slice(&res.stdout).unwrap();
+        assert_eq!(v["decision"], "REJECT");
+        assert_eq!(v["decision_rule"], "rejected:coupling_regression");
+        assert_eq!(v["delta"]["axes"]["coupling"]["dependency_cycles"], -1);
+        assert_eq!(v["delta"]["axes"]["coupling"]["dependency_cycle_files"], 0);
+    }
+
+    // --- Scenario 6: Non-Ruby scope transparency ---
+    {
+        let dir = TempDir::new().unwrap();
+        let root = dir.path();
+        fs::write(root.join("ok.ts"), "export function add(a: number, b: number) { return a + b; }\n").unwrap();
+        assert!(run_mmm(&["snapshot", root.to_str().unwrap(), "--no-git"]).status.success());
+        let res = run_mmm(&["verify", root.to_str().unwrap(), "--no-git", "--verify-cmd", "true"]);
+        assert!(res.status.success());
+        let v: serde_json::Value = serde_json::from_slice(&res.stdout).unwrap();
+        let reasons = v["reasons"].as_array().unwrap();
+        assert!(
+            reasons
+                .iter()
+                .any(|r| r.as_str().unwrap_or("").contains("State axis is unmeasured")),
+            "expected explicit non-Ruby scope note in reasons: {reasons:?}"
+        );
+    }
+}
+
+#[test]
+fn verify_hardening_regression_guards() {
+    // 1. Cross-layer SCC merge (2x 2-file job<->service SCCs -> 1x 4-file cross-layer SCC) -> REJECT
+    {
+        let dir = TempDir::new().unwrap();
+        let root = dir.path();
+        fs::create_dir_all(root.join("app/jobs")).unwrap();
+        fs::create_dir_all(root.join("app/services")).unwrap();
+
+        fs::write(root.join("app/jobs/alpha_job.rb"), "class AlphaJob\n  def perform; AlphaService.new; end\nend\n").unwrap();
+        fs::write(root.join("app/services/alpha_service.rb"), "class AlphaService\n  def run; AlphaJob.new; end\nend\n").unwrap();
+        fs::write(root.join("app/jobs/beta_job.rb"), "class BetaJob\n  def perform; BetaService.new; end\nend\n").unwrap();
+        fs::write(root.join("app/services/beta_service.rb"), "class BetaService\n  def run; BetaJob.new; end\nend\n").unwrap();
+        assert!(run_mmm(&["snapshot", root.to_str().unwrap(), "--no-git"]).status.success());
+
+        fs::write(root.join("app/services/alpha_service.rb"), "class AlphaService\n  def run; AlphaJob.new; BetaJob.new; end\nend\n").unwrap();
+        fs::write(root.join("app/services/beta_service.rb"), "class BetaService\n  def run; BetaJob.new; AlphaJob.new; end\nend\n").unwrap();
+        let res = run_mmm(&["verify", root.to_str().unwrap(), "--no-git", "--verify-cmd", "true"]);
+        assert_eq!(res.status.code(), Some(2));
+        let v: serde_json::Value = serde_json::from_slice(&res.stdout).unwrap();
+        assert_eq!(v["decision"], "REJECT");
+        assert_eq!(v["decision_rule"], "rejected:coupling_regression");
+        assert_eq!(v["delta"]["axes"]["coupling"]["cross_layer_cycles"], -1);
+        assert_eq!(v["delta"]["axes"]["coupling"]["cross_layer_cycle_files"], 0);
+    }
+
+    // 2. Reopening the same Ruby class across 2 files MUST NOT reduce max_cross_method_fields_per_class
+    {
+        let dir = TempDir::new().unwrap();
+        let root = dir.path();
+        fs::create_dir_all(root.join("app/services")).unwrap();
+
+        fs::write(
+            root.join("app/services/order_processor.rb"),
+            r#"class OrderProcessor
+  def step_a; @a = 1; @b = 2; end
+  def read_a; [@a, @b]; end
+  def step_c; @c = 3; @d = 4; end
+  def read_c; [@c, @d]; end
+end
+"#,
+        )
+        .unwrap();
+        assert!(run_mmm(&["snapshot", root.to_str().unwrap(), "--no-git"]).status.success());
+
+        fs::write(
+            root.join("app/services/order_processor.rb"),
+            "class OrderProcessor\n  def step_a; @a = 1; @b = 2; end\n  def read_a; [@a, @b]; end\nend\n",
+        )
+        .unwrap();
+        fs::write(
+            root.join("app/services/order_processor_part2.rb"),
+            "class OrderProcessor\n  def step_c; @c = 3; @d = 4; end\n  def read_c; [@c, @d]; end\n  def extra_line; x = 1; y = 2; x + y; end\nend\n",
+        )
+        .unwrap();
+        let res = run_mmm(&["verify", root.to_str().unwrap(), "--no-git", "--verify-cmd", "true"]);
+        assert_eq!(res.status.code(), Some(2));
+        let v: serde_json::Value = serde_json::from_slice(&res.stdout).unwrap();
+        assert_eq!(v["decision"], "REJECT");
+        assert_eq!(
+            v["delta"]["axes"]["state"]["max_cross_method_fields_per_class"],
+            0,
+            "reopened class must merge fields by owner name"
+        );
+    }
+
+    // 3. State demotion conservation bound: deleting 1 $global while adding 3 class-level @ivar writes -> REJECT
+    {
+        let dir = TempDir::new().unwrap();
+        let root = dir.path();
+        fs::create_dir_all(root.join("app/services")).unwrap();
+
+        fs::write(
+            root.join("app/services/cache.rb"),
+            "class Cache\n  def bump; $HITS = 1; end\nend\n",
+        )
+        .unwrap();
+        assert!(run_mmm(&["snapshot", root.to_str().unwrap(), "--no-git"]).status.success());
+
+        fs::write(
+            root.join("app/services/cache.rb"),
+            "class Cache\n  def self.bump; @a = 1; @b = 2; @c = 3; end\nend\n",
+        )
+        .unwrap();
+        let res = run_mmm(&["verify", root.to_str().unwrap(), "--no-git", "--verify-cmd", "true"]);
+        assert_eq!(res.status.code(), Some(2));
+        let v: serde_json::Value = serde_json::from_slice(&res.stdout).unwrap();
+        assert_eq!(v["decision"], "REJECT");
+        assert_eq!(v["decision_rule"], "rejected:state_regression");
+    }
+
+    // 4. Complexity symbol-offset anti-gaming: simplifying method B while introducing new complex method C -> REJECT
+    {
+        let dir = TempDir::new().unwrap();
+        let root = dir.path();
+        fs::create_dir_all(root.join("app/services")).unwrap();
+
+        let gnarly = |name: &str| {
+            format!(
+                r#"  def {name}(a, b, c, d, e)
+    acc = 0
+    if a
+      if b
+        if c
+          if d
+            acc += 1 if e
+            acc += 2 if a
+          end
+        end
+      end
+    end
+    acc
+  end"#
+            )
+        };
+        fs::write(
+            root.join("app/services/engine.rb"),
+            format!(
+                "class Engine\n{}\n{}\n  def method_c(x); x + 1; end\nend\n",
+                gnarly("method_a"),
+                gnarly("method_b")
+            ),
+        )
+        .unwrap();
+        assert!(run_mmm(&["snapshot", root.to_str().unwrap(), "--no-git"]).status.success());
+
+        fs::write(
+            root.join("app/services/engine.rb"),
+            format!(
+                "class Engine\n{}\n  def method_b(x); x + 1; end\n{}\nend\n",
+                gnarly("method_a"),
+                gnarly("method_c")
+            ),
+        )
+        .unwrap();
+        let res = run_mmm(&["verify", root.to_str().unwrap(), "--no-git", "--verify-cmd", "true"]);
+        assert_eq!(res.status.code(), Some(2));
+        let v: serde_json::Value = serde_json::from_slice(&res.stdout).unwrap();
+        assert_eq!(v["decision"], "REJECT");
+        assert_eq!(v["decision_rule"], "rejected:complexity_regression");
+    }
+
+    // 5. Non-Ruby v3 baseline + newly added Ruby file with $GLOBAL = [] -> REJECT (State regression)
+    {
+        let dir = TempDir::new().unwrap();
+        let root = dir.path();
+        fs::write(root.join("ok.ts"), "export function add(a: number, b: number) { return a + b; }\n").unwrap();
+        assert!(run_mmm(&["snapshot", root.to_str().unwrap(), "--no-git"]).status.success());
+
+        fs::write(root.join("leak.rb"), "class Leak\n  def run; $GLOBAL = []; end\nend\n").unwrap();
+        let res = run_mmm(&["verify", root.to_str().unwrap(), "--no-git", "--verify-cmd", "true"]);
+        assert_eq!(res.status.code(), Some(2));
+        let v: serde_json::Value = serde_json::from_slice(&res.stdout).unwrap();
+        assert_eq!(v["decision"], "REJECT");
+        assert_eq!(v["decision_rule"], "rejected:state_regression");
+    }
+
+    // 6. --no-git mismatch vs baseline -> REJECT (integrity)
+    {
+        let dir = TempDir::new().unwrap();
+        let root = dir.path();
+        fs::write(root.join("ok.rb"), "class Ok\n  def run; 1; end\nend\n").unwrap();
+        assert!(run_mmm(&["snapshot", root.to_str().unwrap()]).status.success());
+        let res = run_mmm(&["verify", root.to_str().unwrap(), "--no-git", "--verify-cmd", "true"]);
+        assert_eq!(res.status.code(), Some(2));
+        let v: serde_json::Value = serde_json::from_slice(&res.stdout).unwrap();
+        assert_eq!(v["decision"], "REJECT");
+        assert_eq!(v["decision_rule"], "rejected:integrity");
+    }
+
+    // 7. State improvement + newly introduced cycle -> REJECT with --axis coupling next_action
+    {
+        let dir = TempDir::new().unwrap();
+        let root = dir.path();
+        fs::create_dir_all(root.join("app/services")).unwrap();
+        fs::write(root.join("app/services/alpha.rb"), "class Alpha\n  def run; $STATE = 1; end\nend\n").unwrap();
+        fs::write(root.join("app/services/beta.rb"), "class Beta\n  def run; 2; end\nend\n").unwrap();
+        assert!(run_mmm(&["snapshot", root.to_str().unwrap(), "--no-git"]).status.success());
+
+        fs::write(root.join("app/services/alpha.rb"), "class Alpha\n  def run; Beta.new; end\nend\n").unwrap();
+        fs::write(root.join("app/services/beta.rb"), "class Beta\n  def run; Alpha.new; end\nend\n").unwrap();
+        let res = run_mmm(&["verify", root.to_str().unwrap(), "--no-git", "--verify-cmd", "true"]);
+        assert_eq!(res.status.code(), Some(2));
+        let v: serde_json::Value = serde_json::from_slice(&res.stdout).unwrap();
+        assert_eq!(v["decision"], "REJECT");
+        assert_eq!(v["decision_rule"], "rejected:state_tradeoff_cycle");
+        assert!(v["next_actions"][0]["command"].as_str().unwrap().contains("--axis coupling"));
+    }
+
+    // 8. Pagination next_action preserves --axis filter
+    {
+        let sample = Path::new(env!("CARGO_MANIFEST_DIR")).join("examples/sample_ruby_app");
+        let out = run_mmm(&[
+            "check",
+            sample.to_str().unwrap(),
+            "--no-git",
+            "--axis",
+            "complexity",
+            "--limit",
+            "1",
+        ]);
+        assert!(out.status.success());
+        let v: serde_json::Value = serde_json::from_slice(&out.stdout).unwrap();
+        let page_action = v["next_actions"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .find(|a| a["id"] == "fetch_next_page")
+            .expect("expected fetch_next_page");
+        assert!(
+            page_action["command"]
+                .as_str()
+                .unwrap()
+                .contains("--axis complexity"),
+            "fetch_next_page must preserve --axis filter: {page_action:?}"
+        );
+    }
+
+    // 9. Schema v2 baseline compatibility emits explicit migration note and accepts gracefully
+    {
+        let dir = TempDir::new().unwrap();
+        let root = dir.path();
+        fs::write(root.join("ok.rb"), "class Ok\n  def run; 1; end\nend\n").unwrap();
+        assert!(run_mmm(&["snapshot", root.to_str().unwrap(), "--no-git"]).status.success());
+        let snap_path = root.join(".mmm/baseline.json");
+        let mut v2: serde_json::Value =
+            serde_json::from_str(&fs::read_to_string(&snap_path).unwrap()).unwrap();
+        v2["schema_version"] = serde_json::json!(2);
+        fs::write(&snap_path, serde_json::to_string_pretty(&v2).unwrap()).unwrap();
+
+        let res = run_mmm(&["verify", root.to_str().unwrap(), "--no-git", "--verify-cmd", "true"]);
+        assert!(res.status.success());
+        let out: serde_json::Value = serde_json::from_slice(&res.stdout).unwrap();
+        assert_eq!(out["decision"], "ACCEPT");
+        assert!(
+            out["reasons"]
+                .as_array()
+                .unwrap()
+                .iter()
+                .any(|r| r.as_str().unwrap_or("").contains("schema v2")),
+            "expected explicit v2 migration note: {:?}",
+            out["reasons"]
+        );
+    }
+}
+
 
 
 

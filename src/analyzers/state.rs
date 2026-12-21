@@ -81,6 +81,15 @@ pub struct SharedStateSite {
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct FieldFlowFact {
+    pub field: String,
+    pub writers: Vec<String>,
+    pub readers: Vec<String>,
+    pub write_sites: usize,
+    pub receiver_mutated: bool,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct ClassStateFact {
     pub owner: String,
     pub start_line: usize,
@@ -93,6 +102,10 @@ pub struct ClassStateFact {
     pub accumulator_fields: usize,
     pub sample_fields: Vec<String>,
     pub sample_methods: Vec<String>,
+    #[serde(default)]
+    pub cross_method_field_names: Vec<String>,
+    #[serde(default)]
+    pub field_flows: Vec<FieldFlowFact>,
 }
 
 #[derive(Debug, Clone, Default, Serialize, Deserialize)]
@@ -961,6 +974,27 @@ fn classify_ivar_flow(raw: &RawClassState, ivar: &str, writes: &[&RawIvarWrite])
     }
 }
 
+fn build_field_flow_fact(
+    raw: &RawClassState,
+    ivar: &str,
+    writes: &[&RawIvarWrite],
+    flow: &IvarFlowClass,
+) -> FieldFlowFact {
+    let writers: BTreeSet<String> = writes.iter().map(|w| w.method.clone()).collect();
+    let readers: BTreeSet<String> = raw
+        .reads
+        .get(ivar)
+        .map(|rs| rs.iter().cloned().collect())
+        .unwrap_or_default();
+    FieldFlowFact {
+        field: ivar.to_string(),
+        writers: writers.into_iter().collect(),
+        readers: readers.into_iter().collect(),
+        write_sites: flow.write_sites,
+        receiver_mutated: flow.is_receiver_mut,
+    }
+}
+
 fn summarize_class_state(owner: &str, raw: &RawClassState) -> Option<ClassStateFact> {
     if raw.frozen_in_init || raw.writes.is_empty() {
         return None;
@@ -981,6 +1015,8 @@ fn summarize_class_state(owner: &str, raw: &RawClassState) -> Option<ClassStateF
     let mut receiver_mutation_fields = 0usize;
     let mut sample_fields = Vec::new();
     let mut sample_methods_set: BTreeSet<String> = BTreeSet::new();
+    let mut cross_method_field_names = Vec::new();
+    let mut field_flows = Vec::new();
 
     for (ivar, writes) in by_ivar {
         if writes.iter().all(|w| w.is_perform_param_bind)
@@ -999,8 +1035,12 @@ fn summarize_class_state(owner: &str, raw: &RawClassState) -> Option<ClassStateF
         multi_writer_fields += usize::from(flow.is_multi_writer);
         if flow.is_read_after_write || flow.is_multi_writer {
             cross_method_flow_fields += 1;
+            cross_method_field_names.push(ivar.to_string());
             if sample_fields.len() < 6 {
                 sample_fields.push(ivar.to_string());
+            }
+            if field_flows.len() < 10 {
+                field_flows.push(build_field_flow_fact(raw, ivar, &writes, &flow));
             }
             sample_methods_set.extend(writes.iter().map(|w| w.method.clone()));
         }
@@ -1021,6 +1061,8 @@ fn summarize_class_state(owner: &str, raw: &RawClassState) -> Option<ClassStateF
         accumulator_fields,
         sample_fields,
         sample_methods: sample_methods_set.into_iter().take(6).collect(),
+        cross_method_field_names,
+        field_flows,
     })
 }
 
@@ -1147,6 +1189,13 @@ fn emit_instance_state_findings(
         );
         metrics.insert("sample_fields".into(), json!(cls.sample_fields));
         metrics.insert("sample_methods".into(), json!(cls.sample_methods));
+        if !cls.field_flows.is_empty() {
+            metrics.insert("field_flows".into(), json!(cls.field_flows));
+            if cls.cross_method_flow_fields > cls.field_flows.len() {
+                metrics.insert("field_flows_total".into(), json!(cls.cross_method_flow_fields));
+                metrics.insert("field_flows_truncated".into(), json!(true));
+            }
+        }
 
         findings.push(Finding {
             id: format!("state-instance-{}", *seq),
@@ -1182,11 +1231,38 @@ fn emit_instance_state_findings(
     }
 }
 
+fn accumulate_class_state_metrics(
+    file: &CachedFileAnalysis,
+    summary: &mut StateMetricsSummary,
+    fields_by_owner: &mut BTreeMap<String, BTreeSet<String>>,
+) {
+    let is_view = is_view_layer_path(&file.rel_path);
+    for cls in &file.state_facts.class_states {
+        summary.accumulator_fields += cls.accumulator_fields;
+        if is_view {
+            continue;
+        }
+        summary.post_construction_mutation_sites += cls.post_ctor_mutation_sites;
+        if cls.cross_method_flow_fields == 0 {
+            continue;
+        }
+        let owner_set = fields_by_owner.entry(cls.owner.clone()).or_default();
+        if cls.cross_method_field_names.is_empty() {
+            for idx in 0..cls.cross_method_flow_fields {
+                owner_set.insert(format!("@{}_{idx}", cls.owner));
+            }
+        } else {
+            owner_set.extend(cls.cross_method_field_names.iter().cloned());
+        }
+    }
+}
+
 pub fn analyze_state(files: &[CachedFileAnalysis]) -> StateAnalysisOutput {
     let mut findings = Vec::new();
     let mut seq = 0usize;
     let mut measured_langs: BTreeSet<String> = BTreeSet::new();
     let mut summary = StateMetricsSummary::default();
+    let mut fields_by_owner: BTreeMap<String, BTreeSet<String>> = BTreeMap::new();
 
     for file in files {
         if !file.state_facts.measured {
@@ -1206,19 +1282,19 @@ pub fn analyze_state(files: &[CachedFileAnalysis]) -> StateAnalysisOutput {
             }
         }
         emit_shared_state_findings(file, &mut seq, &mut findings);
-
-        let is_view = is_view_layer_path(&file.rel_path);
-        for cls in &file.state_facts.class_states {
-            summary.accumulator_fields += cls.accumulator_fields;
-            if !is_view {
-                summary.post_construction_mutation_sites += cls.post_ctor_mutation_sites;
-                summary.cross_method_flow_fields += cls.cross_method_flow_fields;
-                if cls.cross_method_flow_fields > 0 {
-                    summary.stateful_classes += 1;
-                }
-            }
-        }
+        accumulate_class_state_metrics(file, &mut summary, &mut fields_by_owner);
         emit_instance_state_findings(file, &mut seq, &mut findings);
+    }
+
+    let mut fields_per_class: Vec<usize> = fields_by_owner.values().map(BTreeSet::len).collect();
+    summary.stateful_classes = fields_per_class.len();
+    summary.cross_method_flow_fields = fields_per_class.iter().sum();
+    if !fields_per_class.is_empty() {
+        fields_per_class.sort_unstable();
+        let n = fields_per_class.len();
+        let rank90 = (90 * n).div_ceil(100).clamp(1, n);
+        summary.max_cross_method_fields_per_class = fields_per_class[n - 1];
+        summary.p90_cross_method_fields_per_class = fields_per_class[rank90 - 1];
     }
 
     summary.measured_languages = measured_langs.into_iter().collect();

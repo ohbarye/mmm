@@ -29,6 +29,7 @@ pub struct AnalysisOptions {
     pub filter_file: Option<String>,
     pub filter_symbol: Option<String>,
     pub filter_layer: Option<Layer>,
+    pub filter_axis: Option<Axis>,
     pub cache_path: Option<PathBuf>,
     pub top_cognitive: Option<usize>,
     pub top_cyclomatic: Option<usize>,
@@ -310,11 +311,13 @@ fn mark_diff_and_sort_findings(
         }
     }
 
-    // Sort strictly within each (in_diff, severity, layer, rule_id) bucket so raw metrics
-    // with incompatible units are never compared against each other.
+    // Sort by (in_diff, axis_priority [Correctness > State > Coupling > Complexity > Code],
+    // severity, layer, rule_id) so higher-priority axes always surface first while raw metrics
+    // with incompatible units are only compared within the same rule.
     all_findings.sort_by(|a, b| {
         b.in_diff
             .cmp(&a.in_diff)
+            .then_with(|| b.axis.priority().cmp(&a.axis.priority()))
             .then_with(|| b.severity.rank().cmp(&a.severity.rank()))
             .then_with(|| b.layer.priority().cmp(&a.layer.priority()))
             .then_with(|| a.rule_id.cmp(&b.rule_id))
@@ -341,6 +344,9 @@ fn matches_finding_filters(f: &Finding, opts: &AnalysisOptions) -> bool {
         return false;
     }
     if opts.filter_layer.is_some_and(|layer| f.layer != layer) {
+        return false;
+    }
+    if opts.filter_axis.is_some_and(|axis| f.axis != axis) {
         return false;
     }
     if let Some(file_pat) = &opts.filter_file {
@@ -585,14 +591,14 @@ pub fn run_analysis(target: &Path, opts: &AnalysisOptions) -> Result<AnalysisRes
     let git_signals = (opts.use_git_history && canonical.is_dir())
         .then(|| collect_git_history(&canonical, 500))
         .flatten();
-    let macro_out = macro_layer::analyze_macro(
+    let mut macro_out = macro_layer::analyze_macro(
         &analyzed_files,
         &opts.config.thresholds,
         &opts.config.isolated_boundaries,
         git_signals.as_ref(),
         &inheritance,
     );
-    rollup.raw_findings.extend(macro_out.findings);
+    rollup.raw_findings.extend(std::mem::take(&mut macro_out.findings));
 
     let state_out = state::analyze_state(&analyzed_files);
     rollup.raw_findings.extend(state_out.findings);
@@ -606,12 +612,7 @@ pub fn run_analysis(target: &Path, opts: &AnalysisOptions) -> Result<AnalysisRes
         opts.context_lines,
     );
 
-    let graph_metrics = compute_graph_metrics(
-        &all_findings,
-        macro_out.internal_edges,
-        macro_out.packages,
-        macro_out.package_cycles,
-    );
+    let graph_metrics = compute_graph_metrics(&all_findings, macro_out);
     let filtered_findings: Vec<Finding> = all_findings
         .iter()
         .filter(|f| matches_finding_filters(f, opts))
@@ -748,24 +749,37 @@ fn primary_metric_sort_key(f: &Finding) -> f64 {
 
 fn compute_graph_metrics(
     findings: &[Finding],
-    internal_edges: usize,
-    packages: Vec<crate::model::PackageMetrics>,
-    package_cycles: Vec<crate::model::PackageCycleSummary>,
+    macro_out: macro_layer::MacroAnalysisOutput,
 ) -> GraphMetricsSummary {
-    let package_cycles_count = package_cycles.len();
+    let package_cycles_count = macro_out.package_cycles.len();
+    let package_cycle_packages: usize = macro_out
+        .package_cycles
+        .iter()
+        .map(|pc| pc.packages.len())
+        .sum();
     let mut gm = GraphMetricsSummary {
-        internal_edges,
+        internal_edges: macro_out.internal_edges,
+        max_fan_out: macro_out.max_fan_out,
+        p90_fan_out: macro_out.p90_fan_out,
         package_cycles_count,
-        package_cycles,
-        packages,
+        package_cycle_packages,
+        package_cycles: macro_out.package_cycles,
+        packages: macro_out.packages,
         ..GraphMetricsSummary::default()
     };
     for f in findings {
         match f.rule_id.as_str() {
             "dependency-cycle" => {
+                let clen = f
+                    .metrics
+                    .get("cycle_length")
+                    .and_then(|v| v.as_u64())
+                    .unwrap_or(2) as usize;
                 gm.dependency_cycles += 1;
+                gm.dependency_cycle_files += clen;
                 if f.metrics.get("cross_layer").and_then(|v| v.as_bool()) == Some(true) {
                     gm.cross_layer_cycles += 1;
+                    gm.cross_layer_cycle_files += clen;
                 }
             }
             "unstable-dependency" => {

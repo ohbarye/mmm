@@ -480,6 +480,24 @@ impl<'pr> Visit<'pr> for PrismUastBuilder<'_> {
             }
         });
 
+        // Visit optional parameter default expressions so DI defaults like
+        // `def initialize(queue = JobQueue.new)` are captured in the Zeitwerk dependency graph
+        // without altering method body UAST nodes.
+        if let Some(params) = node.parameters() {
+            for opt in params.optionals().iter() {
+                if let Some(op) = opt.as_optional_parameter_node() {
+                    let val = op.value();
+                    let _ = self.collect(|b| b.visit(&val));
+                }
+            }
+            for kw in params.keywords().iter() {
+                if let Some(ok) = kw.as_optional_keyword_parameter_node() {
+                    let val = ok.value();
+                    let _ = self.collect(|b| b.visit(&val));
+                }
+            }
+        }
+
         let body_children = self.collect(|b| {
             if let Some(body) = node.body() {
                 b.visit(&body);

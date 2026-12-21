@@ -22,6 +22,16 @@ impl Axis {
             Axis::Correctness => "correctness",
         }
     }
+
+    pub fn priority(&self) -> u8 {
+        match self {
+            Axis::Correctness => 5,
+            Axis::State => 4,
+            Axis::Coupling => 3,
+            Axis::Complexity => 2,
+            Axis::Code => 1,
+        }
+    }
 }
 
 pub fn rule_axis(rule_id: &str) -> Axis {
@@ -189,6 +199,10 @@ pub struct StateMetricsSummary {
     pub class_level_write_sites: usize,
     pub post_construction_mutation_sites: usize,
     pub cross_method_flow_fields: usize,
+    #[serde(default)]
+    pub max_cross_method_fields_per_class: usize,
+    #[serde(default)]
+    pub p90_cross_method_fields_per_class: usize,
     pub stateful_classes: usize,
     pub accumulator_fields: usize,
     #[serde(default)]
@@ -233,10 +247,22 @@ pub struct PackageCycleSummary {
 pub struct GraphMetricsSummary {
     /// Total resolved internal directed dependency edges |E|
     pub internal_edges: usize,
-    /// Circular module dependencies detected
+    /// Maximum outgoing internal dependency count (fan-out / CBO) on a single file
+    #[serde(default)]
+    pub max_fan_out: usize,
+    /// 90th-percentile outgoing internal dependency count across files
+    #[serde(default)]
+    pub p90_fan_out: usize,
+    /// Circular module dependencies detected (SCC count)
     pub dependency_cycles: usize,
-    /// Cross-layer circular dependencies (e.g. job <-> model)
+    /// Total distinct files participating in non-trivial file SCCs (prevents SCC-merge gaming)
+    #[serde(default)]
+    pub dependency_cycle_files: usize,
+    /// Cross-layer circular dependencies (SCC count; e.g. job <-> model)
     pub cross_layer_cycles: usize,
+    /// Total distinct files participating in cross-layer SCCs (prevents cross-layer SCC-merge gaming)
+    #[serde(default)]
+    pub cross_layer_cycle_files: usize,
     /// Robert C. Martin Stable Dependencies Principle violations (I = Ce / (Ca + Ce))
     pub sdp_violations: usize,
     /// Cross-file Union-Find AST clone clusters (exact alpha-equivalent or Jaccard >= 0.85)
@@ -251,6 +277,9 @@ pub struct GraphMetricsSummary {
     /// Condensed architectural package SCCs of length >= 2
     #[serde(default)]
     pub package_cycles_count: usize,
+    /// Total distinct packages participating in non-trivial condensed package SCCs
+    #[serde(default)]
+    pub package_cycle_packages: usize,
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub package_cycles: Vec<PackageCycleSummary>,
     /// Condensed architectural package coupling & Robert C. Martin instability metrics
@@ -336,7 +365,7 @@ pub struct CheckReport {
     pub log_path: Option<String>,
 }
 
-pub const BASELINE_SCHEMA_VERSION: u32 = 2;
+pub const BASELINE_SCHEMA_VERSION: u32 = 3;
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct BaselineSnapshot {
@@ -348,6 +377,8 @@ pub struct BaselineSnapshot {
     pub config_hash: Option<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub rule_catalog_hash: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub use_git: Option<bool>,
     #[serde(default)]
     pub files_analyzed: usize,
     #[serde(default)]
@@ -370,14 +401,26 @@ pub struct StateAxisDelta {
     pub class_level_write_sites: isize,
     pub post_construction_mutation_sites: isize,
     pub cross_method_flow_fields: isize,
+    #[serde(default)]
+    pub max_cross_method_fields_per_class: isize,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct CouplingAxisDelta {
     pub cross_layer_cycles: isize,
+    #[serde(default)]
+    pub cross_layer_cycle_files: isize,
     pub dependency_cycles: isize,
+    #[serde(default)]
+    pub dependency_cycle_files: isize,
     pub package_cycles_count: isize,
+    #[serde(default)]
+    pub package_cycle_packages: isize,
     pub sdp_violations: isize,
+    #[serde(default)]
+    pub internal_edges: isize,
+    #[serde(default)]
+    pub max_fan_out: isize,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -569,10 +612,10 @@ pub fn rule_catalog() -> Vec<RuleMeta> {
             id: "cross-file-duplicate-ast",
             layer: "macro",
             axis: "code",
-            default_severity: "error",
-            title: "Modular Mirage: Cross-file normalized AST clone cluster",
-            evidence: "Bayardo et al. (WWW 2007) exact Prefix-Filtered Jaccard + Union-Find clustering detects copy-pasted logic across files.",
-            default_fix: "Consolidate duplicated logic into a single shared module/concern and import it.",
+            default_severity: "warning",
+            title: "Cross-file normalized AST clone cluster",
+            evidence: "Bayardo et al. (WWW 2007) exact Prefix-Filtered Jaccard + Union-Find clustering detects duplicated logic across files.",
+            default_fix: "Extract into a shared module ONLY if doing so does not increase State, Coupling, or Complexity (prefer duplication over the wrong abstraction); otherwise keep duplication or configure --boundary.",
         },
         RuleMeta {
             id: "unstable-dependency",

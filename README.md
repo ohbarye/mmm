@@ -63,12 +63,13 @@ By default, every metric and detector in `mmm` maps directly to an established m
 | **Macro** | `unstable-dependency` & Package Graph | $C_a$, $C_e$, and Instability $I = \frac{C_e}{C_a + C_e}$ on both file and condensed package graphs | Robert C. Martin, *ASD* 2002 |
 | **Macro** | `git-cochange-coupling` | Symmetric Jaccard $\frac{c_{AB}}{c_A + c_B - c_{AB}} \ge 0.5$ and Lift $\frac{c_{AB} \cdot N}{c_A \cdot c_B} \ge 2.0$ over non-merge, rename-tracked history | Agrawal et al., *SIGMOD* 1993; Evolution Radar |
 | **Macro** | `git-short-term-churn` | Exact intersection: $(\text{commits} \ge \max(5, p_{90})) \cap (\text{elevated Cognitive or Cyclomatic})$ | Nagappan & Ball, *ICSE* 2005; Tornhill |
-| **Gate** | Retention Gate (`verify`) | Bounded Pareto dominance over `State > Coupling > Complexity > Code` + config/suppression integrity + `--verify-cmd` | Non-regression & anti-gaming invariant |
+| **Gate** | Retention Gate (`verify`) | Asymmetric `State > Coupling > Complexity > Code` guardrail (exact Pareto + allowed higher-axis trade-offs + anti-gaming integrity + `--verify-cmd`) | Observer + asymmetric guardrail (DB/persistent state explicitly out of scope) |
 
 ### Design Invariants
 
 - **Zero synthetic scores or letter grades**: `mmm` never combines incompatible units into an opaque "overall debt" or `A`–`F` grade.
-- **No cross-unit ranking distortion**: findings sort strictly within `(in_diff, severity, layer, rule_id)` using each rule's own measured unit (`cognitive_complexity`, `effective_lines`, `cluster_size`, `target_instability - source_instability`, `jaccard`, `recent_commits`).
+- **Axis-first, unit-safe ordering**: findings sort strictly by `(in_diff, axis [Correctness > State > Coupling > Complexity > Code], severity, layer, rule_id)` and only compare measured units within the same rule.
+- **Explicit scope boundaries**: static State analysis covers in-memory Ruby state (`shared > class-level > instance` + per-field `writers`/`readers` and per-class max/p90); DB / ActiveRecord persistent state is intentionally out of scope, and non-Ruby languages explicitly report `state_metrics.applicable = false`.
 - **Empirical discipline**: rules that fail real-world signal-to-noise validation (e.g. word-list identifier heuristics, comment substring matching, Zeitwerk-hostile micro-file flags, or style-linter duplicates) are deliberately excluded.
 - **Read-only `check`**: `mmm check` never creates `.mmm/` or writes files inside the target repository.
 
@@ -95,7 +96,7 @@ By default, every metric and detector in `mmm` maps directly to an established m
 Running `mmm check examples/sample_ruby_app --no-git --human --limit 3`:
 
 ```text
-mmm v0.2.0 | target: examples/sample_ruby_app | status: issues_found
+mmm v0.3.0 | target: examples/sample_ruby_app | status: issues_found
   files: 6 (cache_hits: 0) | functions: 9 | parse_errors: 0 | findings: 8 (suppressed: 1)
   severity   => critical: 0 | error: 4 | warning: 4 | info: 0
   layers     => micro: 2 | meso: 4 | macro: 2
@@ -136,9 +137,9 @@ flowchart LR
 ```
 
 - **JSON by default** (zero ANSI escapes), with `--compact`, `--human`, `--format simple`, `--format jsonl`, and `--format sarif`.
-- **Zero Pipe Tax**: built-in `--limit`, `--offset`, `--lang`, `--file`, `--symbol`, `--layer`, and `-C <lines>` inline source context — no `| head`, `| tail`, or `| sed`.
-- **HATEOAS `next_actions`**: every JSON response includes contextual next commands with typed parameters.
-- **Exact-Delta Retention Gate (`mmm verify`)**: runs your test suite and rejects any refactor that breaks tests, introduces parse errors, or trades local Micro/Meso improvements for new Macro clones, cycles, or SDP violations (`modular_mirage_regression_detected: true`).
+- **Zero Pipe Tax**: built-in `--limit`, `--offset`, `--lang`, `--file`, `--symbol`, `--layer`, `--axis`, and `-C <lines>` inline source context — no `| head`, `| tail`, or `| sed`.
+- **HATEOAS `next_actions`**: every JSON response includes contextual next commands with typed parameters (targeting `--axis state` / `--axis coupling` first, and the exact regressed `--axis` on `verify` rejection).
+- **Asymmetric Retention Gate (`mmm verify`)**: runs your test suite, rejects test failures, syntax/correctness regressions, config/suppression tampering, and lower-axis-only regressions (e.g. DRYing code in a way that adds Coupling, Complexity, or State), while allowing genuine higher-axis improvements (`State ↓` with acyclic Coupling/Code shift, `Coupling ↓` with threshold-bounded Complexity/Code, `Complexity ↓` with Code/duplication increase) with explicit trade-off disclosure.
 - **Self-Describing Single Source of Truth**: `mmm schema` and `mmm skill` emit the live CLI schema and Agent `SKILL.md` directly from the binary.
 
 ---
