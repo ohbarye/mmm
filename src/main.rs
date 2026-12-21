@@ -960,7 +960,8 @@ fn compute_coupling_delta(s: &Summary, b: &BaselineSnapshot, has_v3: bool) -> Co
 
 fn compute_axis_deltas(s: &Summary, b: &BaselineSnapshot) -> AxisDeltas {
     let has_v3 = b.schema_version >= 3;
-    // Distinguish v1 (state_metrics == None: unknown) from v2/v3 with 0 Ruby files (applicable == false)
+    let has_v4 = b.schema_version >= 4;
+    // Distinguish v1 (state_metrics == None: unknown) from v2+ with 0 Ruby files (applicable == false)
     // where newly adding Ruby shared/instance state MUST be detected as a State regression.
     let state = match &b.state_metrics {
         Some(bs) if bs.applicable || s.state_metrics.applicable => Some(StateAxisDelta {
@@ -968,6 +969,12 @@ fn compute_axis_deltas(s: &Summary, b: &BaselineSnapshot) -> AxisDeltas {
                 - bs.shared_write_sites as isize,
             class_level_write_sites: s.state_metrics.class_level_write_sites as isize
                 - bs.class_level_write_sites as isize,
+            cross_file_ivar_couplings: if has_v4 {
+                s.state_metrics.cross_file_ivar_couplings as isize
+                    - bs.cross_file_ivar_couplings as isize
+            } else {
+                0
+            },
             post_construction_mutation_sites: s.state_metrics.post_construction_mutation_sites
                 as isize
                 - bs.post_construction_mutation_sites as isize,
@@ -1148,7 +1155,7 @@ fn check_baseline_integrity(
         );
     } else if b.schema_version < BASELINE_SCHEMA_VERSION {
         reasons.push(format!(
-            "Baseline uses schema v{} (< v{}); v3 metrics (max_cross_method_fields_per_class, dependency_cycle_files, cross_layer_cycle_files, package_cycle_packages, max_fan_out) are omitted and default-parameter Ruby DI edges may differ. Run `mmm snapshot` to upgrade baseline.",
+            "Baseline uses schema v{} (< v{}); newer metrics (e.g. cross_file_ivar_couplings on v4, cycle_files/max_fan_out/max_cross_method_fields_per_class on v3) are omitted for older schemas. Run `mmm snapshot` to upgrade baseline.",
             b.schema_version, BASELINE_SCHEMA_VERSION
         ));
     }
@@ -1156,36 +1163,48 @@ fn check_baseline_integrity(
 }
 
 /// Intra-State visibility hierarchy grounded in Ractor shareability & Wulf & Shaw (1973):
-/// shared (global/cvar/thread/env/const) > class-level (@ivar on class) > instance-level (@ivar).
+/// `shared > class_level > cross_file_instance > single_file_instance`.
 /// Demoting wider-scope state to narrower-scope state is an improvement ONLY when downstream
 /// increases are bounded by the demoted count (conservation bound); proliferating state is rejected.
 fn evaluate_state_axis(st: &StateAxisDelta) -> (bool, bool) {
-    if st.shared_write_sites > 0 {
-        return (false, true);
-    }
-    if st.shared_write_sites < 0 {
-        let k = -st.shared_write_sites;
-        let bounded = st.class_level_write_sites <= k
-            && st.post_construction_mutation_sites <= k
-            && st.cross_method_flow_fields <= k
-            && st.max_cross_method_fields_per_class <= k;
-        return if bounded { (true, false) } else { (false, true) };
-    }
-    if st.class_level_write_sites > 0 {
-        return (false, true);
-    }
-    if st.class_level_write_sites < 0 {
-        let k = -st.class_level_write_sites;
-        let bounded = st.post_construction_mutation_sites <= k
-            && st.cross_method_flow_fields <= k
-            && st.max_cross_method_fields_per_class <= k;
-        return if bounded { (true, false) } else { (false, true) };
-    }
-    pareto_status(&[
+    let instance_deltas = [
         st.post_construction_mutation_sites,
         st.cross_method_flow_fields,
         st.max_cross_method_fields_per_class,
-    ])
+    ];
+    let tiers: [(isize, &[isize]); 3] = [
+        (
+            st.shared_write_sites,
+            &[
+                st.class_level_write_sites,
+                st.cross_file_ivar_couplings,
+                st.post_construction_mutation_sites,
+                st.cross_method_flow_fields,
+                st.max_cross_method_fields_per_class,
+            ],
+        ),
+        (
+            st.class_level_write_sites,
+            &[
+                st.cross_file_ivar_couplings,
+                st.post_construction_mutation_sites,
+                st.cross_method_flow_fields,
+                st.max_cross_method_fields_per_class,
+            ],
+        ),
+        (st.cross_file_ivar_couplings, &instance_deltas),
+    ];
+    for (tier_delta, downstream) in tiers {
+        if tier_delta > 0 {
+            return (false, true);
+        }
+        if tier_delta < 0 {
+            let k = -tier_delta;
+            let bounded = downstream.iter().all(|&d| d <= k);
+            return if bounded { (true, false) } else { (false, true) };
+        }
+    }
+    pareto_status(&instance_deltas)
 }
 
 /// Intra-Coupling hierarchy:

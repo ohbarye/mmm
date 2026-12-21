@@ -8,10 +8,10 @@ Instructions for AI coding agents working on **`mmm`** (`mmm-cli` — Micro · M
 
 - **Ruby / Rails (deepest support today)**: 2-pass official **Ruby Prism** (`ruby-prism`) + **Rubydex** (`rubydex`) + [`cccc-rb`](https://github.com/moznion/cccc) (`cccc-core`) integration for 100% `cccc`-identical Cognitive/Cyclomatic complexity, Ruby 4.0 syntax fidelity, and lexically-resolved cross-file constant/inheritance/mixin dependency graphs (with pure namespace-shell filtering).
 - **TypeScript / TSX / JavaScript / Python / Rust (basic today, expandable)**: Tree-sitter grammars normalized into a shared UAST, with room for deeper language-specific engines in the future.
-- **3 Diagnostic Layers (14 core rules) + Orthogonal 4-Axis View (`State > Coupling > Complexity > Code`)**:
+- **3 Diagnostic Layers (15 core rules) + Orthogonal 4-Axis View (`State > Coupling > Complexity > Code`)**:
   - **Micro**: Cognitive & McCabe Cyclomatic complexity, `complex-boolean-condition` (plus exact nesting-depth distribution statistics).
   - **Meso**: Block-spanning `long-method` (excluding declarative data tables/heredocs), `too-many-branches`, AST-only `ai-slop-stub`, and Ruby Prism `mutable-instance-state` (post-construction `@ivar` writes & receiver mutations with cross-method flow).
-  - **Macro (Modular Mirage & Shared State)**: Ruby Prism `shared-mutable-state` (Ractor-shareability grounded globals, class vars, class `@ivar`, `Thread.current[]=`, mutable constants), cross-file Union-Find clustered AST clones (exact Prefix-Filtered Jaccard, boundary-aware), Tarjan SCC file & condensed package cycles, Stable Dependencies Principle (`unstable-dependency` + package $C_a, C_e, I$), and non-merge rename-tracked Git co-change (Jaccard + Lift) & Churn × Complexity hotspots.
+  - **Macro (Modular Mirage & Shared/Cross-File State)**: Ruby Prism + Rubydex `shared-mutable-state` (Ractor-shareability grounded globals, class vars, class `@ivar`, `Thread.current[]=`, mutable constants, inherited `class_attribute` in-place mutation), `cross-file-mutable-state` (Concern/Host, Superclass/Subclass, and reopened-class implicit mutable `@ivar` coupling), cross-file Union-Find clustered AST clones (exact Prefix-Filtered Jaccard, boundary-aware), Tarjan SCC file & condensed package cycles, Stable Dependencies Principle (`unstable-dependency` + package $C_a, C_e, I$), and non-merge rename-tracked Git co-change (Jaccard + Lift) & Churn × Complexity hotspots.
 
 ## Development Commands
 

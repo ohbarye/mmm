@@ -421,9 +421,10 @@ fn render_human_metrics(out: &mut String, s: &Summary) {
     if s.state_metrics.applicable {
         let st = &s.state_metrics;
         out.push_str(&format!(
-            "  state      => shared={} class_ivar={} post_ctor_mut={} cross_method_fields={} (max/cls={} p90/cls={}) stateful_classes={} accumulators={} rails_callbacks={}\n",
+            "  state      => shared={} class_ivar={} cross_file_ivar={} post_ctor_mut={} cross_method_fields={} (max/cls={} p90/cls={}) stateful_classes={} accumulators={} rails_callbacks={}\n",
             st.shared_write_sites,
             st.class_level_write_sites,
+            st.cross_file_ivar_couplings,
             st.post_construction_mutation_sites,
             st.cross_method_flow_fields,
             st.max_cross_method_fields_per_class,
@@ -798,7 +799,7 @@ description: Use the `mmm` CLI to detect and autonomously refactor Modular Mirag
 Findings from `mmm check` are ordered by axis priority (`Correctness > State > Coupling > Complexity > Code`) before severity so higher-leverage structural issues always surface before cosmetic Code duplication or length.
 
 - **Allowed higher-axis trade-offs** (`mmm verify` accepts with explicit trade-off disclosure):
-  1. Reducing **State** (e.g., demoting `$global`/`@@cvar` to `@ivar`, splitting a multi-field class, or isolating state into a dedicated collaborator) may increase acyclic Coupling or Code (no new circular dependencies, Complexity stays within thresholds).
+  1. Reducing **State** (e.g., demoting `$global`/`@@cvar` to `@ivar`, eliminating cross-file Concern/Inheritance/Reopened `@ivar` coupling, splitting a multi-field class, or isolating state into a dedicated collaborator) may increase acyclic Coupling or Code (no new circular dependencies, Complexity stays within thresholds).
   2. Reducing **Coupling** (breaking cycles, shrinking SCC participant files, fixing SDP, or cutting fan-out/edges) may increase Complexity within thresholds or Code.
   3. Reducing **Complexity** (e.g., un-abstracting a wrong abstraction) may increase Code **including duplication/clones** when State and Coupling do not regress.
   4. Reducing **Code** (deduplication / shortening) is accepted **only** when State, Coupling, and Complexity do not regress.

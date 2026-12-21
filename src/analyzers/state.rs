@@ -1,5 +1,6 @@
 use crate::cache::CachedFileAnalysis;
 use crate::model::{Axis, Finding, Layer, Location, Severity, StateMetricsSummary};
+use crate::rubydex_adapter::RubydexWorkspaceFacts;
 use ruby_prism::{
     AliasMethodNode, CallNode, CallOperatorWriteNode, ClassNode, ClassVariableAndWriteNode,
     ClassVariableOperatorWriteNode, ClassVariableOrWriteNode, ClassVariableTargetNode,
@@ -109,12 +110,37 @@ pub struct ClassStateFact {
 }
 
 #[derive(Debug, Clone, Default, Serialize, Deserialize)]
+pub struct OwnerIvarProfile {
+    pub owner: String,
+    pub start_line: usize,
+    pub end_line: usize,
+    pub is_module: bool,
+    pub frozen_in_init: bool,
+    #[serde(default)]
+    pub post_ctor_writes: BTreeMap<String, Vec<String>>,
+    #[serde(default)]
+    pub memo_writes: BTreeMap<String, Vec<String>>,
+    #[serde(default)]
+    pub init_writes: Vec<String>,
+    #[serde(default)]
+    pub reads: BTreeMap<String, Vec<String>>,
+    #[serde(default)]
+    pub receiver_mutated: Vec<String>,
+    #[serde(default)]
+    pub class_attributes: BTreeMap<String, usize>,
+    #[serde(default)]
+    pub class_attr_mutations: Vec<(String, usize)>,
+}
+
+#[derive(Debug, Clone, Default, Serialize, Deserialize)]
 pub struct FileStateFacts {
     pub measured: bool,
     #[serde(default)]
     pub shared_writes: Vec<SharedStateSite>,
     #[serde(default)]
     pub class_states: Vec<ClassStateFact>,
+    #[serde(default)]
+    pub owner_profiles: Vec<OwnerIvarProfile>,
     #[serde(default)]
     pub rails_persistence_callbacks: usize,
 }
@@ -151,6 +177,7 @@ struct RawIvarWrite {
 struct RawClassState {
     start_line: usize,
     end_line: usize,
+    is_module: bool,
     init_ivars: HashSet<String>,
     init_int_ivars: HashSet<String>,
     init_calls: HashSet<String>,
@@ -160,6 +187,8 @@ struct RawClassState {
     reads: HashMap<String, HashSet<String>>,
     or_empty_hash_ivars: HashSet<String>,
     frozen_in_init: bool,
+    class_attributes: BTreeMap<String, usize>,
+    class_attr_mutations: Vec<(String, usize)>,
 }
 
 #[derive(Clone)]
@@ -345,12 +374,21 @@ impl<'a> RubyStateCollector<'a> {
     }
 
     fn current_owner(&self) -> String {
-        let parts: Vec<&str> = self
-            .owner_stack
-            .iter()
-            .filter(|f| !f.name.is_empty())
-            .map(|f| f.name.as_str())
-            .collect();
+        let mut parts: Vec<&str> = Vec::new();
+        for f in &self.owner_stack {
+            let trimmed = f.name.trim();
+            if trimmed.is_empty() {
+                continue;
+            }
+            if let Some(rooted) = trimmed.strip_prefix("::") {
+                parts.clear();
+                if !rooted.is_empty() {
+                    parts.push(rooted);
+                }
+            } else {
+                parts.push(trimmed);
+            }
+        }
         if parts.is_empty() {
             "<top>".to_string()
         } else {
@@ -477,6 +515,15 @@ impl<'a> RubyStateCollector<'a> {
             return;
         }
         if mname == "class_attribute" {
+            if let Some(args) = node.arguments() {
+                let owner = self.current_owner();
+                let entry = self.classes.entry(owner).or_default();
+                for arg in args.arguments().iter() {
+                    if let Some(sym) = extract_symbol_or_string(&arg) {
+                        entry.class_attributes.entry(sym).or_insert(line);
+                    }
+                }
+            }
             let text = slice_node(self.source, &node.as_node());
             let mutable_default = (text.contains("default: []") || text.contains("default: {}"))
                 && !text.contains(".freeze");
@@ -564,7 +611,35 @@ impl<'a> RubyStateCollector<'a> {
             && self.mutable_constants.contains(recv_text)
         {
             self.record_shared(recv_text.to_string(), "mutable_constant", line, false);
+            return;
         }
+
+        if self.in_class_level_scope()
+            && RECEIVER_MUTATOR_METHODS.contains(&mname)
+            && let Some(attr_name) = self.extract_class_attr_receiver(&recv)
+        {
+            let owner = self.current_owner();
+            self.classes
+                .entry(owner)
+                .or_default()
+                .class_attr_mutations
+                .push((attr_name, line));
+        }
+    }
+
+    fn extract_class_attr_receiver(&self, recv: &PrismNode<'_>) -> Option<String> {
+        let call = recv.as_call_node()?;
+        if call.arguments().is_some() || call.block().is_some() {
+            return None;
+        }
+        let valid_recv = match call.receiver() {
+            None => true,
+            Some(inner) => slice_node(self.source, &inner).trim() == "self",
+        };
+        if !valid_recv {
+            return None;
+        }
+        Some(String::from_utf8_lossy(call.name().as_slice()).into_owned())
     }
 }
 
@@ -599,6 +674,7 @@ impl<'pr> Visit<'pr> for RubyStateCollector<'_> {
         });
         let owner = self.current_owner();
         let entry = self.classes.entry(owner).or_default();
+        entry.is_module = true;
         if entry.start_line == 0 {
             entry.start_line = start_line;
             entry.end_line = end_line;
@@ -858,6 +934,15 @@ impl<'pr> Visit<'pr> for RubyStateCollector<'_> {
                 let text = slice_node(self.source, &recv).trim();
                 if self.mutable_constants.contains(text) {
                     self.record_shared(text.to_string(), "mutable_constant", line, false);
+                } else if self.in_class_level_scope()
+                    && let Some(attr_name) = self.extract_class_attr_receiver(&recv)
+                {
+                    let owner = self.current_owner();
+                    self.classes
+                        .entry(owner)
+                        .or_default()
+                        .class_attr_mutations
+                        .push((attr_name, line));
                 }
             }
         }
@@ -1066,6 +1151,83 @@ fn summarize_class_state(owner: &str, raw: &RawClassState) -> Option<ClassStateF
     })
 }
 
+fn build_owner_profile(owner: &str, raw: &RawClassState) -> Option<OwnerIvarProfile> {
+    if raw.writes.is_empty()
+        && raw.reads.is_empty()
+        && raw.init_ivars.is_empty()
+        && raw.class_attributes.is_empty()
+        && raw.class_attr_mutations.is_empty()
+    {
+        return None;
+    }
+
+    let init_only_helpers = find_init_only_helpers(raw);
+    let mut by_ivar: BTreeMap<&str, Vec<&RawIvarWrite>> = BTreeMap::new();
+    for w in &raw.writes {
+        if !init_only_helpers.contains(&w.method) {
+            by_ivar.entry(w.ivar.as_str()).or_default().push(w);
+        }
+    }
+
+    let mut post_ctor_writes: BTreeMap<String, Vec<String>> = BTreeMap::new();
+    let mut memo_writes: BTreeMap<String, Vec<String>> = BTreeMap::new();
+    let mut receiver_mutated: BTreeSet<String> = BTreeSet::new();
+
+    for (ivar, writes) in by_ivar {
+        if writes.iter().all(|w| w.is_perform_param_bind) || is_accumulator_ivar(raw, ivar, &writes) {
+            continue;
+        }
+        let methods: Vec<String> = writes
+            .iter()
+            .map(|w| w.method.clone())
+            .collect::<BTreeSet<_>>()
+            .into_iter()
+            .collect();
+        if is_strict_memo_ivar(&writes, raw.or_empty_hash_ivars.contains(ivar)) {
+            memo_writes.insert(ivar.to_string(), methods);
+            continue;
+        }
+        if writes
+            .iter()
+            .any(|w| matches!(w.kind, WriteKind::ReceiverMut | WriteKind::ReceiverIndexOr))
+        {
+            receiver_mutated.insert(ivar.to_string());
+        }
+        post_ctor_writes.insert(ivar.to_string(), methods);
+    }
+
+    let reads: BTreeMap<String, Vec<String>> = raw
+        .reads
+        .iter()
+        .map(|(iv, ms)| {
+            let sorted: Vec<String> = ms.iter().cloned().collect::<BTreeSet<_>>().into_iter().collect();
+            (iv.clone(), sorted)
+        })
+        .collect();
+    let init_writes: Vec<String> = raw
+        .init_ivars
+        .iter()
+        .cloned()
+        .collect::<BTreeSet<_>>()
+        .into_iter()
+        .collect();
+
+    Some(OwnerIvarProfile {
+        owner: owner.to_string(),
+        start_line: raw.start_line.max(1),
+        end_line: raw.end_line.max(raw.start_line.max(1)),
+        is_module: raw.is_module,
+        frozen_in_init: raw.frozen_in_init,
+        post_ctor_writes,
+        memo_writes,
+        init_writes,
+        reads,
+        receiver_mutated: receiver_mutated.into_iter().collect(),
+        class_attributes: raw.class_attributes.clone(),
+        class_attr_mutations: raw.class_attr_mutations.clone(),
+    })
+}
+
 pub fn collect_ruby_state_facts(
     root: &PrismNode<'_>,
     source: &str,
@@ -1079,11 +1241,17 @@ pub fn collect_ruby_state_facts(
         .iter()
         .filter_map(|(owner, raw)| summarize_class_state(owner, raw))
         .collect();
+    let owner_profiles: Vec<OwnerIvarProfile> = collector
+        .classes
+        .iter()
+        .filter_map(|(owner, raw)| build_owner_profile(owner, raw))
+        .collect();
 
     FileStateFacts {
         measured: true,
         shared_writes: collector.shared_writes,
         class_states,
+        owner_profiles,
         rails_persistence_callbacks: collector.rails_persistence_callbacks,
     }
 }
@@ -1257,12 +1425,429 @@ fn accumulate_class_state_metrics(
     }
 }
 
-pub fn analyze_state(files: &[CachedFileAnalysis]) -> StateAnalysisOutput {
+fn profile_touched_ivars(p: &OwnerIvarProfile) -> BTreeSet<&str> {
+    let mut out: BTreeSet<&str> = BTreeSet::new();
+    out.extend(p.post_ctor_writes.keys().map(String::as_str));
+    out.extend(p.memo_writes.keys().map(String::as_str));
+    out.extend(p.init_writes.iter().map(String::as_str));
+    out.extend(p.reads.keys().map(String::as_str));
+    out
+}
+
+fn profile_has_non_ctor_write(p: &OwnerIvarProfile, ivar: &str) -> bool {
+    p.post_ctor_writes.contains_key(ivar) || p.memo_writes.contains_key(ivar)
+}
+
+fn find_shared_mutable_ivars<'a>(
+    a: &'a OwnerIvarProfile,
+    b: &'a OwnerIvarProfile,
+    require_post_ctor_on_one_side: bool,
+) -> Vec<String> {
+    if a.frozen_in_init || b.frozen_in_init {
+        return Vec::new();
+    }
+    let touched_a = profile_touched_ivars(a);
+    let touched_b = profile_touched_ivars(b);
+    let mut shared = Vec::new();
+    for iv in touched_a.intersection(&touched_b) {
+        let mut_hit = if require_post_ctor_on_one_side {
+            a.post_ctor_writes.contains_key(*iv) || b.post_ctor_writes.contains_key(*iv)
+        } else {
+            profile_has_non_ctor_write(a, iv) || profile_has_non_ctor_write(b, iv)
+        };
+        if mut_hit {
+            shared.push((*iv).to_string());
+        }
+    }
+    shared
+}
+
+struct CrossFileCouplingSpec<'a> {
+    kind: &'static str,
+    owner: &'a str,
+    owner_file: &'a str,
+    owner_line: usize,
+    peer_owner: &'a str,
+    peer_file: &'a str,
+    peer_line: usize,
+    fields: Vec<String>,
+}
+
+fn emit_cross_file_state_finding(
+    spec: CrossFileCouplingSpec<'_>,
+    seq: &mut usize,
+    findings: &mut Vec<Finding>,
+) {
+    *seq += 1;
+    let preview: Vec<&str> = spec.fields.iter().take(6).map(String::as_str).collect();
+    let mut metrics = BTreeMap::new();
+    metrics.insert("coupling_kind".into(), json!(spec.kind));
+    metrics.insert("owner".into(), json!(spec.owner));
+    metrics.insert("peer_owner".into(), json!(spec.peer_owner));
+    metrics.insert("peer_file".into(), json!(spec.peer_file));
+    metrics.insert("field_count".into(), json!(spec.fields.len()));
+    metrics.insert("fields".into(), json!(spec.fields));
+
+    let msg = match spec.kind {
+        "mixin_host_ivar_coupling" => format!(
+            "Cross-File Mutable State (mixin <-> host @ivar): '{}' ({}) and mixed-in '{}' ({}) share mutable field(s) ({}).",
+            spec.owner,
+            spec.owner_file,
+            spec.peer_owner,
+            spec.peer_file,
+            preview.join(", ")
+        ),
+        "inheritance_ivar_coupling" => format!(
+            "Cross-File Mutable State (subclass <-> superclass @ivar): '{}' ({}) and ancestor '{}' ({}) share post-construction mutable field(s) ({}).",
+            spec.owner,
+            spec.owner_file,
+            spec.peer_owner,
+            spec.peer_file,
+            preview.join(", ")
+        ),
+        _ => format!(
+            "Cross-File Mutable State (reopened class @ivar): '{}' shares post-construction mutable field(s) ({}) across '{}' and '{}'.",
+            spec.owner,
+            preview.join(", "),
+            spec.owner_file,
+            spec.peer_file
+        ),
+    };
+
+    findings.push(Finding {
+        id: format!("state-cross-file-{}", *seq),
+        rule_id: "cross-file-mutable-state".into(),
+        layer: Layer::Macro,
+        axis: Axis::State,
+        severity: Severity::Warning,
+        message: msg,
+        fix_hint: format!(
+            "Remove implicit cross-file @ivar sharing ({}) between '{}' and '{}' by passing explicit arguments/return values or encapsulating state within one file.",
+            preview.join(", "),
+            spec.owner,
+            spec.peer_owner
+        ),
+        location: Location {
+            file: spec.owner_file.to_string(),
+            start_line: spec.owner_line,
+            end_line: spec.owner_line,
+            symbol: Some(spec.owner.to_string()),
+        },
+        related_locations: vec![Location {
+            file: spec.peer_file.to_string(),
+            start_line: spec.peer_line,
+            end_line: spec.peer_line,
+            symbol: Some(spec.peer_owner.to_string()),
+        }],
+        metrics,
+        context: Vec::new(),
+        in_diff: false,
+    });
+}
+
+struct CrossFileEmitter<'a> {
+    couplings_seen: &'a mut BTreeSet<(String, String)>,
+    fields_by_owner: &'a mut BTreeMap<String, BTreeSet<String>>,
+    seq: &'a mut usize,
+    findings: &'a mut Vec<Finding>,
+}
+
+fn check_reopened_pair(
+    fqn: &str,
+    a: (&str, &OwnerIvarProfile),
+    b: (&str, &OwnerIvarProfile),
+    out: &mut CrossFileEmitter<'_>,
+) {
+    let (file_a, prof_a) = a;
+    let (file_b, prof_b) = b;
+    if file_a == file_b {
+        return;
+    }
+    let shared = find_shared_mutable_ivars(prof_a, prof_b, true);
+    if shared.is_empty() {
+        return;
+    }
+    for iv in &shared {
+        out.couplings_seen.insert((fqn.to_string(), iv.clone()));
+        out.fields_by_owner
+            .entry(fqn.to_string())
+            .or_default()
+            .insert(iv.clone());
+    }
+    emit_cross_file_state_finding(
+        CrossFileCouplingSpec {
+            kind: "reopened_class_ivar_flow",
+            owner: fqn,
+            owner_file: file_a,
+            owner_line: prof_a.start_line,
+            peer_owner: fqn,
+            peer_file: file_b,
+            peer_line: prof_b.start_line,
+            fields: shared,
+        },
+        out.seq,
+        out.findings,
+    );
+}
+
+fn detect_reopened_class_couplings<'a>(
+    rubydex: &RubydexWorkspaceFacts,
+    profiles_by_fqn: &BTreeMap<&'a str, Vec<(&'a str, &'a OwnerIvarProfile)>>,
+    out: &mut CrossFileEmitter<'_>,
+) {
+    for (fqn, sub_files) in &rubydex.substantive_decl_files {
+        if sub_files.len() < 2 {
+            continue;
+        }
+        let Some(profs) = profiles_by_fqn.get(fqn.as_str()) else {
+            continue;
+        };
+        let allowed: HashSet<&str> = sub_files.iter().map(String::as_str).collect();
+        let substantive_profs: Vec<(&str, &OwnerIvarProfile)> = profs
+            .iter()
+            .copied()
+            .filter(|(rel, _)| allowed.contains(*rel))
+            .collect();
+        for i in 0..substantive_profs.len() {
+            for j in (i + 1)..substantive_profs.len() {
+                check_reopened_pair(fqn, substantive_profs[i], substantive_profs[j], out);
+            }
+        }
+    }
+}
+
+struct AncestorCheckConfig {
+    kind: &'static str,
+    require_post_ctor_only: bool,
+    skip_module_hosts: bool,
+}
+
+fn check_ancestor_profile_pair<'a>(
+    cfg: &AncestorCheckConfig,
+    host: (&'a str, &'a str, &'a OwnerIvarProfile),
+    peer: (&'a str, &'a str, &'a OwnerIvarProfile),
+    emitted_pairs: &mut HashSet<(&'a str, &'a str, &'a str, &'a str)>,
+    out: &mut CrossFileEmitter<'_>,
+) {
+    let (host_fqn, host_file, host_prof) = host;
+    let (peer_fqn, peer_file, peer_prof) = peer;
+    if host_file == peer_file || (cfg.skip_module_hosts && host_prof.is_module) {
+        return;
+    }
+    if !emitted_pairs.insert((host_fqn, host_file, peer_fqn, peer_file)) {
+        return;
+    }
+    let shared = find_shared_mutable_ivars(host_prof, peer_prof, cfg.require_post_ctor_only);
+    if shared.is_empty() {
+        return;
+    }
+    for iv in &shared {
+        out.couplings_seen.insert((host_fqn.to_string(), iv.clone()));
+    }
+    emit_cross_file_state_finding(
+        CrossFileCouplingSpec {
+            kind: cfg.kind,
+            owner: host_fqn,
+            owner_file: host_file,
+            owner_line: host_prof.start_line,
+            peer_owner: peer_fqn,
+            peer_file,
+            peer_line: peer_prof.start_line,
+            fields: shared,
+        },
+        out.seq,
+        out.findings,
+    );
+}
+
+fn detect_ancestor_pair_couplings<'a>(
+    cfg: &AncestorCheckConfig,
+    links: &'a BTreeMap<String, Vec<String>>,
+    profiles_by_fqn: &BTreeMap<&'a str, Vec<(&'a str, &'a OwnerIvarProfile)>>,
+    out: &mut CrossFileEmitter<'_>,
+) {
+    let mut emitted_pairs: HashSet<(&'a str, &'a str, &'a str, &'a str)> = HashSet::new();
+    for (host_fqn, peer_fqns) in links {
+        let Some(host_profs) = profiles_by_fqn.get(host_fqn.as_str()) else {
+            continue;
+        };
+        for peer_fqn in peer_fqns {
+            let Some(peer_profs) = profiles_by_fqn.get(peer_fqn.as_str()) else {
+                continue;
+            };
+            for &(host_file, host_prof) in host_profs {
+                for &(peer_file, peer_prof) in peer_profs {
+                    check_ancestor_profile_pair(
+                        cfg,
+                        (host_fqn.as_str(), host_file, host_prof),
+                        (peer_fqn.as_str(), peer_file, peer_prof),
+                        &mut emitted_pairs,
+                        out,
+                    );
+                }
+            }
+        }
+    }
+}
+
+type DeclaredAttrIndex<'a> = HashMap<&'a str, HashMap<&'a str, (&'a str, usize)>>;
+
+fn build_declared_class_attrs(files: &[CachedFileAnalysis]) -> DeclaredAttrIndex<'_> {
+    let mut declared_attrs: DeclaredAttrIndex<'_> = HashMap::new();
+    for file in files {
+        for prof in &file.state_facts.owner_profiles {
+            if prof.class_attributes.is_empty() {
+                continue;
+            }
+            let entry = declared_attrs.entry(prof.owner.as_str()).or_default();
+            for (attr, &line) in &prof.class_attributes {
+                entry.entry(attr.as_str()).or_insert((file.rel_path.as_str(), line));
+            }
+        }
+    }
+    declared_attrs
+}
+
+fn resolve_class_attr_decl<'a>(
+    owner: &'a str,
+    attr_name: &str,
+    ancestors: &[&'a str],
+    declared_attrs: &DeclaredAttrIndex<'a>,
+) -> Option<(&'a str, &'a str, usize, bool)> {
+    ancestors
+        .iter()
+        .find_map(|&anc| {
+            declared_attrs
+                .get(anc)
+                .and_then(|m| m.get(attr_name))
+                .map(|&(dfile, dline)| (anc, dfile, dline, true))
+        })
+        .or_else(|| {
+            declared_attrs
+                .get(owner)
+                .and_then(|m| m.get(attr_name))
+                .map(|&(dfile, dline)| (owner, dfile, dline, false))
+        })
+}
+
+fn emit_class_attr_mutation_finding(
+    file_rel: &str,
+    owner: &str,
+    attr_name: &str,
+    line: usize,
+    decl: (&str, &str, usize, bool),
+    seq: &mut usize,
+    findings: &mut Vec<Finding>,
+) {
+    let (decl_owner, decl_file, decl_line, is_inherited) = decl;
+    *seq += 1;
+    let kind = if is_inherited {
+        "inherited_class_attribute_mutation"
+    } else {
+        "class_attribute_mutation"
+    };
+    let mut metrics = BTreeMap::new();
+    metrics.insert("state_kind".into(), json!(kind));
+    metrics.insert("slot".into(), json!(format!("class_attribute:{attr_name}")));
+    metrics.insert("declared_on".into(), json!(decl_owner));
+    metrics.insert("write_sites".into(), json!(1));
+    let related = if decl_file != file_rel {
+        vec![Location {
+            file: decl_file.to_string(),
+            start_line: decl_line,
+            end_line: decl_line,
+            symbol: Some(decl_owner.to_string()),
+        }]
+    } else {
+        Vec::new()
+    };
+    findings.push(Finding {
+        id: format!("state-shared-{}", *seq),
+        rule_id: "shared-mutable-state".into(),
+        layer: Layer::Macro,
+        axis: Axis::State,
+        severity: Severity::Warning,
+        message: format!(
+            "Shared Mutable State ({kind}): '{owner}' mutates class_attribute '{attr_name}' in place (declared on '{decl_owner}'), leaking state across the class hierarchy."
+        ),
+        fix_hint: format!(
+            "Reassign `self.{attr_name} = {attr_name} + [...]` instead of mutating in place so subclasses do not share mutable class_attribute containers."
+        ),
+        location: Location {
+            file: file_rel.to_string(),
+            start_line: line,
+            end_line: line,
+            symbol: Some(owner.to_string()),
+        },
+        related_locations: related,
+        metrics,
+        context: Vec::new(),
+        in_diff: false,
+    });
+}
+
+fn detect_inherited_class_attribute_mutations(
+    files: &[CachedFileAnalysis],
+    rubydex: &RubydexWorkspaceFacts,
+    summary: &mut StateMetricsSummary,
+    seq: &mut usize,
+    findings: &mut Vec<Finding>,
+) {
+    let declared_attrs = build_declared_class_attrs(files);
+    if declared_attrs.is_empty() {
+        return;
+    }
+
+    for file in files {
+        for prof in &file.state_facts.owner_profiles {
+            if prof.class_attr_mutations.is_empty() {
+                continue;
+            }
+            let ancestors: Vec<&str> = rubydex
+                .class_superclass_fqns
+                .get(prof.owner.as_str())
+                .into_iter()
+                .flatten()
+                .chain(
+                    rubydex
+                        .ancestor_mixin_fqns
+                        .get(prof.owner.as_str())
+                        .into_iter()
+                        .flatten(),
+                )
+                .map(String::as_str)
+                .collect();
+
+            for (attr_name, line) in &prof.class_attr_mutations {
+                if let Some(decl) =
+                    resolve_class_attr_decl(&prof.owner, attr_name, &ancestors, &declared_attrs)
+                {
+                    summary.shared_write_sites += 1;
+                    emit_class_attr_mutation_finding(
+                        &file.rel_path,
+                        &prof.owner,
+                        attr_name,
+                        *line,
+                        decl,
+                        seq,
+                        findings,
+                    );
+                }
+            }
+        }
+    }
+}
+
+pub fn analyze_state(
+    files: &[CachedFileAnalysis],
+    rubydex: &RubydexWorkspaceFacts,
+) -> StateAnalysisOutput {
     let mut findings = Vec::new();
     let mut seq = 0usize;
     let mut measured_langs: BTreeSet<String> = BTreeSet::new();
     let mut summary = StateMetricsSummary::default();
     let mut fields_by_owner: BTreeMap<String, BTreeSet<String>> = BTreeMap::new();
+    let mut profiles_by_fqn: BTreeMap<&str, Vec<(&str, &OwnerIvarProfile)>> = BTreeMap::new();
 
     for file in files {
         if !file.state_facts.measured {
@@ -1284,7 +1869,48 @@ pub fn analyze_state(files: &[CachedFileAnalysis]) -> StateAnalysisOutput {
         emit_shared_state_findings(file, &mut seq, &mut findings);
         accumulate_class_state_metrics(file, &mut summary, &mut fields_by_owner);
         emit_instance_state_findings(file, &mut seq, &mut findings);
+
+        if !is_view_layer_path(&file.rel_path) {
+            for prof in &file.state_facts.owner_profiles {
+                profiles_by_fqn
+                    .entry(prof.owner.as_str())
+                    .or_default()
+                    .push((file.rel_path.as_str(), prof));
+            }
+        }
     }
+
+    let mut couplings_seen: BTreeSet<(String, String)> = BTreeSet::new();
+    let mut emitter = CrossFileEmitter {
+        couplings_seen: &mut couplings_seen,
+        fields_by_owner: &mut fields_by_owner,
+        seq: &mut seq,
+        findings: &mut findings,
+    };
+    detect_reopened_class_couplings(rubydex, &profiles_by_fqn, &mut emitter);
+    detect_ancestor_pair_couplings(
+        &AncestorCheckConfig {
+            kind: "mixin_host_ivar_coupling",
+            require_post_ctor_only: false,
+            skip_module_hosts: true,
+        },
+        &rubydex.ancestor_mixin_fqns,
+        &profiles_by_fqn,
+        &mut emitter,
+    );
+    detect_ancestor_pair_couplings(
+        &AncestorCheckConfig {
+            kind: "inheritance_ivar_coupling",
+            require_post_ctor_only: true,
+            skip_module_hosts: false,
+        },
+        &rubydex.class_superclass_fqns,
+        &profiles_by_fqn,
+        &mut emitter,
+    );
+    detect_inherited_class_attribute_mutations(files, rubydex, &mut summary, &mut seq, &mut findings);
+
+    summary.cross_file_ivar_couplings = couplings_seen.len();
 
     let mut fields_per_class: Vec<usize> = fields_by_owner.values().map(BTreeSet::len).collect();
     summary.stateful_classes = fields_per_class.len();

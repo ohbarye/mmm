@@ -227,8 +227,9 @@ fn schema_and_skill_generation_stay_in_sync() {
     let sv: serde_json::Value = serde_json::from_slice(&schema_out.stdout).unwrap();
     assert_eq!(sv["tool"], "mmm");
     let rules = sv["rules"].as_array().unwrap();
-    assert_eq!(rules.len(), 14);
+    assert_eq!(rules.len(), 15);
     assert!(rules.iter().any(|r| r["id"] == "mutable-instance-state" && r["axis"] == "state"));
+    assert!(rules.iter().any(|r| r["id"] == "cross-file-mutable-state" && r["axis"] == "state"));
     assert!(rules.iter().any(|r| r["id"] == "shared-mutable-state" && r["axis"] == "state"));
 
     let skill_out = run_mmm(&["skill"]);
@@ -237,6 +238,7 @@ fn schema_and_skill_generation_stay_in_sync() {
     assert!(skill_md.contains("mmm verify"));
     assert!(skill_md.contains("cross-file-duplicate-ast"));
     assert!(skill_md.contains("mutable-instance-state"));
+    assert!(skill_md.contains("cross-file-mutable-state"));
     assert!(skill_md.contains("shared-mutable-state"));
 }
 
@@ -2611,4 +2613,436 @@ end
         "expected abstract inherited Ledger::Record#execute to be exempt from ai-slop-stub, got: {stubs:#?}"
     );
 }
+
+#[test]
+fn phase2_cross_file_mutable_state_detects_mixin_inheritance_and_reopened_couplings() {
+    let dir = TempDir::new().unwrap();
+    let root = dir.path();
+
+    // 1. Mixin <-> Host implicit @ivar coupling (Admin::Closure + DepositTerminable sharing @callbacks)
+    fs::create_dir_all(root.join("app/models/admin/closure")).unwrap();
+    fs::write(
+        root.join("app/models/admin/closure/deposit_terminable.rb"),
+        r#"module Admin
+  class Closure
+    module DepositTerminable
+      def cancel_deposits!
+        @callbacks << :cancel_deposit
+      end
+    end
+  end
+end
+"#,
+    )
+    .unwrap();
+    // Clean memoizing concern whose @memo_client is NEVER directly touched by host -> must NOT flag
+    fs::write(
+        root.join("app/models/admin/closure/clean_memo.rb"),
+        r#"module Admin
+  class Closure
+    module CleanMemo
+      def memo_client
+        @memo_client ||= Object.new
+      end
+    end
+  end
+end
+"#,
+    )
+    .unwrap();
+    fs::write(
+        root.join("app/models/admin/closure.rb"),
+        r#"module Admin
+  class Closure
+    include DepositTerminable
+    include CleanMemo
+
+    def initialize
+      @callbacks = []
+    end
+
+    def run!
+      cancel_deposits!
+      memo_client
+      @callbacks.each(&:to_s)
+    end
+  end
+end
+"#,
+    )
+    .unwrap();
+
+    // 2. Superclass <-> Subclass post-ctor @ivar flow (BaseLoader <-> FileLoader sharing @rows;
+    //    init-only @source read by subclass must NOT flag!)
+    fs::create_dir_all(root.join("app/lib/loaders")).unwrap();
+    fs::write(
+        root.join("app/lib/loaders/base_loader.rb"),
+        r#"module Loaders
+  class BaseLoader
+    def initialize(source)
+      @source = source
+      @rows = []
+    end
+
+    def each_row
+      @rows.each { |r| r }
+    end
+  end
+end
+"#,
+    )
+    .unwrap();
+    fs::write(
+        root.join("app/lib/loaders/file_loader.rb"),
+        r#"module Loaders
+  class FileLoader < BaseLoader
+    def load!
+      @rows = [@source]
+    end
+  end
+end
+"#,
+    )
+    .unwrap();
+
+    // 3. Reopened substantive class sharing post-ctor @stage across 2 files
+    //    (pure namespace shell `class Pipeline; class Helper; end; end` must NOT trigger!)
+    fs::create_dir_all(root.join("app/services/pipeline")).unwrap();
+    fs::write(
+        root.join("app/services/pipeline.rb"),
+        r#"class Pipeline
+  def start
+    @stage = :started
+  end
+end
+"#,
+    )
+    .unwrap();
+    fs::write(
+        root.join("app/services/pipeline_ext.rb"),
+        r#"class Pipeline
+  def current_stage
+    @stage
+  end
+end
+"#,
+    )
+    .unwrap();
+    fs::write(
+        root.join("app/services/pipeline/helper.rb"),
+        r#"class Pipeline
+  class Helper
+    def help
+      1
+    end
+  end
+end
+"#,
+    )
+    .unwrap();
+
+    // 4. View-layer Controller + Concern sharing @current_user must stay exempt
+    fs::create_dir_all(root.join("app/controllers/concerns")).unwrap();
+    fs::write(
+        root.join("app/controllers/concerns/authenticatable.rb"),
+        r#"module Authenticatable
+  def authenticate!
+    @current_user = :user
+  end
+end
+"#,
+    )
+    .unwrap();
+    fs::write(
+        root.join("app/controllers/orders_controller.rb"),
+        r#"class OrdersController
+  include Authenticatable
+
+  def index
+    @current_user
+  end
+end
+"#,
+    )
+    .unwrap();
+
+    let out = run_mmm(&[
+        "check",
+        root.to_str().unwrap(),
+        "--no-git",
+        "--lang",
+        "ruby",
+        "--axis",
+        "state",
+        "--limit",
+        "100",
+    ]);
+    assert!(out.status.success());
+    let v: serde_json::Value = serde_json::from_slice(&out.stdout).unwrap();
+    let findings = v["findings"].as_array().unwrap();
+    let cf: Vec<&serde_json::Value> = findings
+        .iter()
+        .filter(|f| f["rule_id"] == "cross-file-mutable-state")
+        .collect();
+
+    assert_eq!(
+        cf.len(),
+        3,
+        "expected exactly 3 cross-file-mutable-state findings (mixin, inheritance, reopened), got: {cf:#?}"
+    );
+    assert_eq!(v["summary"]["state_metrics"]["cross_file_ivar_couplings"], 3);
+
+    assert!(cf.iter().any(|f| {
+        f["metrics"]["coupling_kind"] == "mixin_host_ivar_coupling"
+            && f["metrics"]["owner"] == "Admin::Closure"
+            && f["metrics"]["peer_owner"] == "Admin::Closure::DepositTerminable"
+            && f["metrics"]["fields"] == serde_json::json!(["@callbacks"])
+    }));
+    assert!(cf.iter().any(|f| {
+        f["metrics"]["coupling_kind"] == "inheritance_ivar_coupling"
+            && f["metrics"]["owner"] == "Loaders::FileLoader"
+            && f["metrics"]["peer_owner"] == "Loaders::BaseLoader"
+            && f["metrics"]["fields"] == serde_json::json!(["@rows"])
+    }));
+    assert!(cf.iter().any(|f| {
+        f["metrics"]["coupling_kind"] == "reopened_class_ivar_flow"
+            && f["metrics"]["owner"] == "Pipeline"
+            && f["metrics"]["fields"] == serde_json::json!(["@stage"])
+    }));
+}
+
+#[test]
+fn phase3_multilevel_inheritance_class_attribute_mutation_and_verify_v4() {
+    // 1. Multi-level inheritance + transitive mixin abstract exemption + inherited class_attribute mutation
+    {
+        let dir = TempDir::new().unwrap();
+        let root = dir.path();
+
+        fs::create_dir_all(root.join("app/lib/jobs")).unwrap();
+        fs::write(
+            root.join("app/lib/jobs/root_job.rb"),
+            r#"module Jobs
+  class RootJob
+    class_attribute :handlers, default: [].freeze
+
+    def run
+      raise NotImplementedError
+    end
+  end
+end
+"#,
+        )
+        .unwrap();
+        fs::write(
+            root.join("app/lib/jobs/mid_job.rb"),
+            r#"module Jobs
+  class MidJob < RootJob
+    def log_start
+      "start"
+    end
+  end
+end
+"#,
+        )
+        .unwrap();
+        fs::write(
+            root.join("app/lib/jobs/leaf_job.rb"),
+            r#"module Jobs
+  class LeafJob < MidJob
+    handlers << :audit
+
+    def run
+      :ok
+    end
+  end
+end
+"#,
+        )
+        .unwrap();
+        // Transitive mixin: LeafMixin <- MidMixin <- Consumer
+        fs::write(
+            root.join("app/lib/jobs/leaf_mixin.rb"),
+            r#"module Jobs
+  module LeafMixin
+    def hook
+      raise NotImplementedError
+    end
+  end
+end
+"#,
+        )
+        .unwrap();
+        fs::write(
+            root.join("app/lib/jobs/mid_mixin.rb"),
+            r#"module Jobs
+  module MidMixin
+    include LeafMixin
+  end
+end
+"#,
+        )
+        .unwrap();
+        fs::write(
+            root.join("app/lib/jobs/consumer.rb"),
+            r#"module Jobs
+  class Consumer
+    include MidMixin
+
+    def hook
+      :done
+    end
+  end
+end
+"#,
+        )
+        .unwrap();
+
+        let out = run_mmm(&[
+            "check",
+            root.to_str().unwrap(),
+            "--no-git",
+            "--lang",
+            "ruby",
+            "--limit",
+            "100",
+        ]);
+        assert!(out.status.success());
+        let v: serde_json::Value = serde_json::from_slice(&out.stdout).unwrap();
+        let findings = v["findings"].as_array().unwrap();
+
+        // Both multi-level inherited RootJob#run and transitively mixed-in LeafMixin#hook are exempt
+        assert!(
+            !findings.iter().any(|f| f["rule_id"] == "ai-slop-stub"),
+            "expected multi-level inherited and transitive mixin abstract methods to be exempt, got: {findings:#?}"
+        );
+
+        // LeafJob mutating RootJob's class_attribute :handlers in place MUST be flagged as shared-mutable-state
+        let ca_mut = findings
+            .iter()
+            .find(|f| {
+                f["rule_id"] == "shared-mutable-state"
+                    && f["metrics"]["state_kind"] == "inherited_class_attribute_mutation"
+            })
+            .unwrap_or_else(|| panic!("expected inherited_class_attribute_mutation, got: {findings:#?}"));
+        assert_eq!(ca_mut["metrics"]["declared_on"], "Jobs::RootJob");
+        assert_eq!(ca_mut["metrics"]["slot"], "class_attribute:handlers");
+        assert_eq!(ca_mut["location"]["file"], "app/lib/jobs/leaf_job.rb");
+    }
+
+    // 2. Verify v4 rejects hiding instance state by splitting into a Concern sharing @ivar,
+    //    and accepts eliminating a cross-file Concern @ivar coupling.
+    {
+        let dir = TempDir::new().unwrap();
+        let root = dir.path();
+        fs::create_dir_all(root.join("app/services")).unwrap();
+        fs::write(
+            root.join("app/services/order_processor.rb"),
+            r#"class OrderProcessor
+  def compute
+    @total = 100
+  end
+
+  def render
+    @total.to_s
+  end
+end
+"#,
+        )
+        .unwrap();
+
+        let snap = run_mmm(&["snapshot", root.to_str().unwrap(), "--no-git"]);
+        assert!(snap.status.success());
+        let sv: serde_json::Value = serde_json::from_slice(&snap.stdout).unwrap();
+        assert_eq!(sv["schema_version"], 4);
+
+        // Attempt to hide @total by splitting `compute` into a Concern -> cross_file_ivar_couplings 0 -> 1 -> REJECT!
+        fs::write(
+            root.join("app/services/order_compute.rb"),
+            r#"module OrderCompute
+  def compute
+    @total = 100
+  end
+end
+"#,
+        )
+        .unwrap();
+        fs::write(
+            root.join("app/services/order_processor.rb"),
+            r#"class OrderProcessor
+  include OrderCompute
+
+  def render
+    @total.to_s
+  end
+end
+"#,
+        )
+        .unwrap();
+
+        let rej = run_mmm(&["verify", root.to_str().unwrap(), "--no-git", "--verify-cmd", "true"]);
+        assert!(!rej.status.success(), "splitting into a stateful Concern must be REJECTED");
+        let rv: serde_json::Value = serde_json::from_slice(&rej.stdout).unwrap();
+        assert_eq!(rv["decision"], "REJECT");
+        assert_eq!(rv["delta"]["axes"]["state"]["cross_file_ivar_couplings"], 1);
+
+        // Now re-snapshot the Concern-coupled state, then eliminate cross-file @total sharing -> ACCEPT!
+        assert!(run_mmm(&["snapshot", root.to_str().unwrap(), "--no-git"]).status.success());
+        fs::write(
+            root.join("app/services/order_compute.rb"),
+            r#"module OrderCompute
+  def compute
+    100
+  end
+end
+"#,
+        )
+        .unwrap();
+        fs::write(
+            root.join("app/services/order_processor.rb"),
+            r#"class OrderProcessor
+  include OrderCompute
+
+  def render
+    compute.to_s
+  end
+end
+"#,
+        )
+        .unwrap();
+
+        let acc = run_mmm(&["verify", root.to_str().unwrap(), "--no-git", "--verify-cmd", "true"]);
+        assert!(acc.status.success(), "eliminating cross-file Concern @ivar coupling must be ACCEPTED");
+        let av: serde_json::Value = serde_json::from_slice(&acc.stdout).unwrap();
+        assert_eq!(av["decision"], "ACCEPT");
+        assert_eq!(av["delta"]["axes"]["state"]["cross_file_ivar_couplings"], -1);
+    }
+
+    // 3. Schema v3 baseline compatibility emits explicit migration note and accepts gracefully
+    {
+        let dir = TempDir::new().unwrap();
+        let root = dir.path();
+        fs::write(root.join("ok.rb"), "class Ok\n  def run; 1; end\nend\n").unwrap();
+        assert!(run_mmm(&["snapshot", root.to_str().unwrap(), "--no-git"]).status.success());
+        let snap_path = root.join(".mmm/baseline.json");
+        let mut v3: serde_json::Value =
+            serde_json::from_str(&fs::read_to_string(&snap_path).unwrap()).unwrap();
+        v3["schema_version"] = serde_json::json!(3);
+        fs::write(&snap_path, serde_json::to_string_pretty(&v3).unwrap()).unwrap();
+
+        let res = run_mmm(&["verify", root.to_str().unwrap(), "--no-git", "--verify-cmd", "true"]);
+        assert!(res.status.success());
+        let out: serde_json::Value = serde_json::from_slice(&res.stdout).unwrap();
+        assert_eq!(out["decision"], "ACCEPT");
+        assert!(
+            out["reasons"]
+                .as_array()
+                .unwrap()
+                .iter()
+                .any(|r| r.as_str().unwrap_or("").contains("schema v3")),
+            "expected explicit v3 migration note: {:?}",
+            out["reasons"]
+        );
+    }
+}
+
 

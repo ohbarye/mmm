@@ -2,7 +2,7 @@ use rayon::prelude::*;
 use rubydex::{
     indexing::{IndexerBackend, LanguageId, build_local_graph},
     model::{
-        declaration::{Declaration, Namespace},
+        declaration::{Ancestor, Declaration, Namespace},
         definitions::Definition,
         graph::Graph,
         ids::{ConstantReferenceId, DeclarationId, DefinitionId, UriId},
@@ -16,10 +16,18 @@ use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet};
 pub struct RubydexWorkspaceFacts {
     /// Resolved Ruby constant-reference edges: `(src_rel_path, dst_rel_path, min_1based_line)`.
     pub edges: Vec<(String, String, usize)>,
-    /// Resolved Ruby class inheritance edges: `(child_rel_path, parent_rel_path)`.
+    /// Resolved Ruby class inheritance edges (direct + transitive workspace ancestors):
+    /// `(child_rel_path, ancestor_class_rel_path)`.
     pub superclass_edges: Vec<(String, String)>,
-    /// Resolved Ruby mixin edges (`include`/`prepend`/`extend`): `(consumer_rel_path, mixin_rel_path)`.
+    /// Resolved Ruby mixin edges (`include`/`prepend`/`extend`, direct + transitive):
+    /// `(consumer_rel_path, mixin_rel_path)`.
     pub mixin_edges: Vec<(String, String)>,
+    /// Ordered workspace ancestor class FQNs (excluding self) for each workspace class FQN.
+    pub class_superclass_fqns: BTreeMap<String, Vec<String>>,
+    /// Ordered workspace included/prepended module FQNs (excluding self) for each class/module FQN.
+    pub ancestor_mixin_fqns: BTreeMap<String, Vec<String>>,
+    /// Substantive defining files (excluding pure namespace shells) for each workspace class/module FQN.
+    pub substantive_decl_files: BTreeMap<String, Vec<String>>,
 }
 
 fn compute_line_starts(source: &str) -> Vec<usize> {
@@ -190,9 +198,12 @@ fn collect_resolved_constant_edges<'a>(
         .collect()
 }
 
-struct InheritanceEdges {
-    superclass_edges: Vec<(String, String)>,
-    mixin_edges: Vec<(String, String)>,
+struct AncestorGraphData<'a> {
+    superclass_set: BTreeSet<(&'a str, &'a str)>,
+    mixin_set: BTreeSet<(&'a str, &'a str)>,
+    class_superclass_fqns: BTreeMap<String, Vec<String>>,
+    ancestor_mixin_fqns: BTreeMap<String, Vec<String>>,
+    substantive_decl_files: BTreeMap<String, Vec<String>>,
 }
 
 fn record_mixins<'a>(
@@ -235,14 +246,13 @@ fn record_superclass<'a>(
     }
 }
 
-fn collect_inheritance_and_mixin_edges<'a>(
+fn collect_direct_inheritance_edges<'a>(
     graph: &Graph,
     uri_id_to_rel: &HashMap<UriId, &'a str>,
     decl_targets: &HashMap<DeclarationId, Vec<&'a str>>,
-) -> InheritanceEdges {
-    let mut superclass_set: BTreeSet<(&'a str, &'a str)> = BTreeSet::new();
-    let mut mixin_set: BTreeSet<(&'a str, &'a str)> = BTreeSet::new();
-
+    superclass_set: &mut BTreeSet<(&'a str, &'a str)>,
+    mixin_set: &mut BTreeSet<(&'a str, &'a str)>,
+) {
     for def in graph.definitions().values() {
         let Some(&src_rel) = uri_id_to_rel.get(def.uri_id()) else {
             continue;
@@ -254,36 +264,169 @@ fn collect_inheritance_and_mixin_edges<'a>(
                     src_rel,
                     c.superclass_ref(),
                     decl_targets,
-                    &mut superclass_set,
+                    superclass_set,
                 );
-                record_mixins(graph, src_rel, c.mixins(), decl_targets, &mut mixin_set);
+                record_mixins(graph, src_rel, c.mixins(), decl_targets, mixin_set);
             }
             Definition::Module(m) => {
-                record_mixins(graph, src_rel, m.mixins(), decl_targets, &mut mixin_set);
+                record_mixins(graph, src_rel, m.mixins(), decl_targets, mixin_set);
             }
             Definition::SingletonClass(sc) => {
-                record_mixins(graph, src_rel, sc.mixins(), decl_targets, &mut mixin_set);
+                record_mixins(graph, src_rel, sc.mixins(), decl_targets, mixin_set);
             }
             _ => {}
         }
     }
+}
 
-    let superclass_edges = superclass_set
-        .into_iter()
-        .map(|(c, p)| (c.to_string(), p.to_string()))
-        .collect();
-    let mixin_edges = mixin_set
-        .into_iter()
-        .map(|(c, m)| (c.to_string(), m.to_string()))
-        .collect();
-    InheritanceEdges {
-        superclass_edges,
-        mixin_edges,
+fn insert_file_pairs<'a>(
+    src_files: &[&'a str],
+    dst_files: &[&'a str],
+    out: &mut BTreeSet<(&'a str, &'a str)>,
+) {
+    for &src in src_files {
+        for &dst in dst_files {
+            if src != dst {
+                out.insert((src, dst));
+            }
+        }
     }
 }
 
+struct DeclAncestorScratch<'g> {
+    super_fqns: Vec<String>,
+    mixin_fqns: Vec<String>,
+    seen_super: HashSet<&'g str>,
+    seen_mixin: HashSet<&'g str>,
+}
+
+fn push_unique_fqn<'g>(name: &'g str, seen: &mut HashSet<&'g str>, out: &mut Vec<String>) {
+    if seen.insert(name) {
+        out.push(name.to_string());
+    }
+}
+
+fn record_single_ancestor<'g, 'a>(
+    graph: &'g Graph,
+    anc_id: DeclarationId,
+    is_class: bool,
+    self_files: &[&'a str],
+    decl_targets: &HashMap<DeclarationId, Vec<&'a str>>,
+    scratch: &mut DeclAncestorScratch<'g>,
+    data: &mut AncestorGraphData<'a>,
+) {
+    let Some(anc_files) = decl_targets.get(&anc_id) else {
+        return;
+    };
+    let Some(Declaration::Namespace(anc_ns)) = graph.declarations().get(&anc_id) else {
+        return;
+    };
+    match anc_ns {
+        Namespace::Class(_) if is_class => {
+            push_unique_fqn(anc_ns.name(), &mut scratch.seen_super, &mut scratch.super_fqns);
+            insert_file_pairs(self_files, anc_files, &mut data.superclass_set);
+        }
+        Namespace::Module(_) => {
+            push_unique_fqn(anc_ns.name(), &mut scratch.seen_mixin, &mut scratch.mixin_fqns);
+            insert_file_pairs(self_files, anc_files, &mut data.mixin_set);
+        }
+        _ => {}
+    }
+}
+
+fn record_linearized_ancestors_for_decl<'a>(
+    graph: &Graph,
+    decl_id: DeclarationId,
+    ns: &Namespace,
+    self_files: &[&'a str],
+    decl_targets: &HashMap<DeclarationId, Vec<&'a str>>,
+    data: &mut AncestorGraphData<'a>,
+) {
+    let is_class = matches!(ns, Namespace::Class(_));
+    let mut scratch = DeclAncestorScratch {
+        super_fqns: Vec::new(),
+        mixin_fqns: Vec::new(),
+        seen_super: HashSet::new(),
+        seen_mixin: HashSet::new(),
+    };
+
+    for anc in ns.ancestors().iter() {
+        if let Ancestor::Complete(anc_id) = *anc
+            && anc_id != decl_id
+        {
+            record_single_ancestor(
+                graph,
+                anc_id,
+                is_class,
+                self_files,
+                decl_targets,
+                &mut scratch,
+                data,
+            );
+        }
+    }
+
+    let self_name = ns.name().to_string();
+    if !scratch.super_fqns.is_empty() {
+        data.class_superclass_fqns
+            .insert(self_name.clone(), scratch.super_fqns);
+    }
+    if !scratch.mixin_fqns.is_empty() {
+        data.ancestor_mixin_fqns
+            .insert(self_name, scratch.mixin_fqns);
+    }
+}
+
+fn collect_ancestor_graph<'a>(
+    graph: &Graph,
+    uri_id_to_rel: &HashMap<UriId, &'a str>,
+    decl_targets: &HashMap<DeclarationId, Vec<&'a str>>,
+) -> AncestorGraphData<'a> {
+    let mut data = AncestorGraphData {
+        superclass_set: BTreeSet::new(),
+        mixin_set: BTreeSet::new(),
+        class_superclass_fqns: BTreeMap::new(),
+        ancestor_mixin_fqns: BTreeMap::new(),
+        substantive_decl_files: BTreeMap::new(),
+    };
+
+    collect_direct_inheritance_edges(
+        graph,
+        uri_id_to_rel,
+        decl_targets,
+        &mut data.superclass_set,
+        &mut data.mixin_set,
+    );
+
+    for (decl_id, decl) in graph.declarations() {
+        let Declaration::Namespace(ns) = decl else {
+            continue;
+        };
+        if !matches!(ns, Namespace::Class(_) | Namespace::Module(_)) {
+            continue;
+        }
+        let Some(self_files) = decl_targets.get(decl_id) else {
+            continue;
+        };
+        data.substantive_decl_files.insert(
+            ns.name().to_string(),
+            self_files.iter().map(|s| (*s).to_string()).collect(),
+        );
+        record_linearized_ancestors_for_decl(
+            graph,
+            *decl_id,
+            ns,
+            self_files,
+            decl_targets,
+            &mut data,
+        );
+    }
+
+    data
+}
+
 /// Analyze all workspace Ruby files with Rubydex to obtain lexically-accurate cross-file
-/// constant dependency edges, superclass inheritance edges, and mixin edges.
+/// constant dependency edges, direct and transitive inheritance/mixin edges, and ancestor chains.
 pub fn analyze_ruby_workspace(ruby_files: &[(&str, &str)], jobs: usize) -> RubydexWorkspaceFacts {
     if ruby_files.is_empty() {
         return RubydexWorkspaceFacts::default();
@@ -305,11 +448,25 @@ pub fn analyze_ruby_workspace(ruby_files: &[(&str, &str)], jobs: usize) -> Rubyd
 
     let edges =
         collect_resolved_constant_edges(&graph, &uri_id_to_rel, &source_by_rel, &decl_targets);
-    let inh = collect_inheritance_and_mixin_edges(&graph, &uri_id_to_rel, &decl_targets);
+    let anc = collect_ancestor_graph(&graph, &uri_id_to_rel, &decl_targets);
+
+    let superclass_edges = anc
+        .superclass_set
+        .into_iter()
+        .map(|(c, p)| (c.to_string(), p.to_string()))
+        .collect();
+    let mixin_edges = anc
+        .mixin_set
+        .into_iter()
+        .map(|(c, m)| (c.to_string(), m.to_string()))
+        .collect();
 
     RubydexWorkspaceFacts {
         edges,
-        superclass_edges: inh.superclass_edges,
-        mixin_edges: inh.mixin_edges,
+        superclass_edges,
+        mixin_edges,
+        class_superclass_fqns: anc.class_superclass_fqns,
+        ancestor_mixin_fqns: anc.ancestor_mixin_fqns,
+        substantive_decl_files: anc.substantive_decl_files,
     }
 }

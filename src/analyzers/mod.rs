@@ -609,7 +609,7 @@ pub fn run_analysis(target: &Path, opts: &AnalysisOptions) -> Result<AnalysisRes
     );
     rollup.raw_findings.extend(std::mem::take(&mut macro_out.findings));
 
-    let state_out = state::analyze_state(&analyzed_files);
+    let state_out = state::analyze_state(&analyzed_files, &rubydex_facts);
     rollup.raw_findings.extend(state_out.findings);
 
     let (mut all_findings, suppressed_findings) =

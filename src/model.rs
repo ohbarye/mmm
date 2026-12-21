@@ -36,7 +36,9 @@ impl Axis {
 
 pub fn rule_axis(rule_id: &str) -> Axis {
     match rule_id {
-        "mutable-instance-state" | "shared-mutable-state" => Axis::State,
+        "mutable-instance-state" | "cross-file-mutable-state" | "shared-mutable-state" => {
+            Axis::State
+        }
         "dependency-cycle" | "unstable-dependency" | "git-cochange-coupling" => Axis::Coupling,
         "cognitive-complexity"
         | "cyclomatic-complexity"
@@ -197,6 +199,8 @@ pub struct StateMetricsSummary {
     pub measured_files: usize,
     pub shared_write_sites: usize,
     pub class_level_write_sites: usize,
+    #[serde(default)]
+    pub cross_file_ivar_couplings: usize,
     pub post_construction_mutation_sites: usize,
     pub cross_method_flow_fields: usize,
     #[serde(default)]
@@ -365,7 +369,7 @@ pub struct CheckReport {
     pub log_path: Option<String>,
 }
 
-pub const BASELINE_SCHEMA_VERSION: u32 = 3;
+pub const BASELINE_SCHEMA_VERSION: u32 = 4;
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct BaselineSnapshot {
@@ -399,6 +403,8 @@ pub struct BaselineSnapshot {
 pub struct StateAxisDelta {
     pub shared_write_sites: isize,
     pub class_level_write_sites: isize,
+    #[serde(default)]
+    pub cross_file_ivar_couplings: isize,
     pub post_construction_mutation_sites: isize,
     pub cross_method_flow_fields: isize,
     #[serde(default)]
@@ -598,6 +604,15 @@ pub fn rule_catalog() -> Vec<RuleMeta> {
             title: "Post-construction instance state mutation with cross-method flow (Ruby Prism)",
             evidence: "Moseley & Marks (Out of the Tar Pit, 2006) & Coblenz et al. (ICSE 2016): post-construction field writes and receiver mutations read across methods create temporal coupling and execution-order dependence.",
             default_fix: "Replace mutable instance scratchpad fields with explicit local variables, return values, or an immutable Data/Struct context passed between helpers.",
+        },
+        RuleMeta {
+            id: "cross-file-mutable-state",
+            layer: "macro",
+            axis: "state",
+            default_severity: "warning",
+            title: "Cross-file implicit mutable @ivar coupling across mixins, inheritance, or reopened classes (Ruby Prism + Rubydex)",
+            evidence: "Wulf & Shaw (1973) & Parnas (1972): sharing mutable @ivar slots across Concern/Host, Superclass/Subclass, or reopened-class file boundaries creates hidden state contracts that cannot be reasoned about locally.",
+            default_fix: "Eliminate cross-file @ivar sharing by passing explicit arguments/return values or isolating mutable state behind a single-class interface.",
         },
         RuleMeta {
             id: "shared-mutable-state",

@@ -33,7 +33,7 @@ Yet when humans or AI coding agents evolve a large codebase, a distinct structur
 | Complex multi-clause boolean conditions | Partial | — | **Yes** (`complex-boolean-condition`) |
 | Block-spanning method bloat & branching | Partial | Split per `<block>` | **Yes** (declarative data tables excluded) |
 | AST-only unimplemented stubs (`todo!()`, `NotImplementedError`) | — | — | **Yes** (`ai-slop-stub`, zero comment noise) |
-| Post-construction & process-shared mutable state (Ruby Prism) | Partial (`Style/GlobalVars`) | — | **Yes** (`mutable-instance-state`, `shared-mutable-state`, receiver mutations) |
+| Post-construction, cross-file & process-shared mutable state (Ruby Prism + Rubydex) | Partial (`Style/GlobalVars`) | — | **Yes** (`mutable-instance-state`, `cross-file-mutable-state`, `shared-mutable-state`, inherited `class_attribute` mutation) |
 | Cross-file $\alpha$-renamed AST clone clusters | — | — | **Yes** (exact Prefix-Filtered Jaccard) |
 | File & condensed package dependency SCCs | — | — | **Yes** (imports + Rails Zeitwerk) |
 | Package coupling & SDP violations ($C_a, C_e, I$) | — | — | **Yes** (with cut-candidate `sample_edges`) |
@@ -96,7 +96,7 @@ By default, every metric and detector in `mmm` maps directly to an established m
 Running `mmm check examples/sample_ruby_app --no-git --human --limit 3`:
 
 ```text
-mmm v0.3.0 | target: examples/sample_ruby_app | status: issues_found
+mmm v0.4.0 | target: examples/sample_ruby_app | status: issues_found
   files: 6 (cache_hits: 0) | functions: 9 | parse_errors: 0 | findings: 8 (suppressed: 1)
   severity   => critical: 0 | error: 4 | warning: 4 | info: 0
   layers     => micro: 2 | meso: 4 | macro: 2
