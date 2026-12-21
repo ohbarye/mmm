@@ -6,7 +6,7 @@ Instructions for AI coding agents working on **`mmm`** (`mmm-cli` — Micro · M
 
 `mmm` is a single-binary Rust CLI designed for autonomous coding-agent improvement loops (`check` -> `snapshot` -> edit -> `verify`).
 
-- **Ruby / Rails (deepest support today)**: 2-pass official **Ruby Prism** (`ruby-prism`) + [`cccc-rb`](https://github.com/moznion/cccc) (`cccc-core`) integration for 100% `cccc`-identical Cognitive/Cyclomatic complexity, Ruby 4.0 syntax fidelity, and Rails Zeitwerk constant-reference dependency graphs.
+- **Ruby / Rails (deepest support today)**: 2-pass official **Ruby Prism** (`ruby-prism`) + **Rubydex** (`rubydex`) + [`cccc-rb`](https://github.com/moznion/cccc) (`cccc-core`) integration for 100% `cccc`-identical Cognitive/Cyclomatic complexity, Ruby 4.0 syntax fidelity, and lexically-resolved cross-file constant/inheritance/mixin dependency graphs (with pure namespace-shell filtering).
 - **TypeScript / TSX / JavaScript / Python / Rust (basic today, expandable)**: Tree-sitter grammars normalized into a shared UAST, with room for deeper language-specific engines in the future.
 - **3 Diagnostic Layers (14 core rules) + Orthogonal 4-Axis View (`State > Coupling > Complexity > Code`)**:
   - **Micro**: Cognitive & McCabe Cyclomatic complexity, `complex-boolean-condition` (plus exact nesting-depth distribution statistics).
@@ -15,7 +15,7 @@ Instructions for AI coding agents working on **`mmm`** (`mmm-cli` — Micro · M
 
 ## Development Commands
 
-Requires Rust (2024 edition), a C99 compiler, and `libclang` (for `ruby-prism`).
+Requires Rust (`>= 1.99.1`, 2024 edition), a C99 compiler, and `libclang` (for `ruby-prism`).
 
 ```bash
 # Run all unit & integration tests (must pass with zero compiler warnings)
@@ -34,7 +34,8 @@ See `docs/HANDOFF.md` for the prioritized roadmap, known Rails heuristics to ref
 ## Architecture Map
 
 - `src/main.rs` — `clap` CLI definition (`check`, `snapshot`, `verify`, `schema`, `skill`), config/flag merging, retention gate (`verify`), exit codes (`0` clean/pass, `1` CLI/runtime error, `2` quality/test/parse gate failure).
-- `src/ruby_prism_adapter.rs` — 2-pass Ruby engine: Pass 1 calls `cccc_rb::analyze_source` for exact complexity & syntax errors; Pass 2 walks `ruby_prism::parse` via `Visit` to build `UFile`, extract comments/`# mmm-ignore` suppressions, and collect Rails Zeitwerk constant references.
+- `src/ruby_prism_adapter.rs` — 2-pass Ruby engine: Pass 1 calls `cccc_rb::analyze_source` for exact complexity & syntax errors; Pass 2 walks `ruby_prism::parse` via `Visit` to build `UFile`, extract comments/`# mmm-ignore` suppressions, and collect explicit `require`/`require_relative` imports and per-file state facts.
+- `src/rubydex_adapter.rs` — Cross-file Ruby static resolver powered by `rubydex`: builds local graphs in parallel from in-memory sources, resolves lexical & ancestor constant references, superclass inheritance, and mixins, and filters pure `class`/`module` namespace shells via `lexical_nesting_id()`.
 - `src/uast.rs` — Tree-sitter multi-language UAST mapper (TS/TSX/JS/Python/Rust), α-renamed normalized clone token fingerprinting (preserves call names, constants, and Ruby symbols), and `mmm-ignore` parser.
 - `src/analyzers/micro.rs` — Micro layer detectors (`cognitive-complexity`, `cyclomatic-complexity`, `complex-boolean-condition`; uses `cccc-rb` scores for Ruby) + exact nesting depth metric collection.
 - `src/analyzers/meso.rs` — Meso layer detectors (`long-method`, `too-many-branches`, AST-only `ai-slop-stub`; respects idiomatic Ruby abstract `base.rb` `raise NotImplementedError`).

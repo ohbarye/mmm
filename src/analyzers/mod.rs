@@ -585,7 +585,15 @@ pub fn run_analysis(target: &Path, opts: &AnalysisOptions) -> Result<AnalysisRes
     )?;
     save_analysis_cache(opts.cache_path.as_deref(), &analyzed_files);
 
-    let inheritance = macro_layer::build_inheritance_index(&analyzed_files);
+    let ruby_sources: Vec<(&str, &str)> = discovered
+        .iter()
+        .filter(|df| df.lang == SourceLang::Ruby)
+        .map(|df| (df.rel_path.as_str(), df.source.as_str()))
+        .collect();
+    let rubydex_facts =
+        crate::rubydex_adapter::analyze_ruby_workspace(&ruby_sources, opts.config.jobs);
+
+    let inheritance = macro_layer::build_inheritance_index(&analyzed_files, &rubydex_facts);
     let mut rollup = collect_per_file_rollup(&analyzed_files, &inheritance);
 
     let git_signals = (opts.use_git_history && canonical.is_dir())
@@ -597,6 +605,7 @@ pub fn run_analysis(target: &Path, opts: &AnalysisOptions) -> Result<AnalysisRes
         &opts.config.isolated_boundaries,
         git_signals.as_ref(),
         &inheritance,
+        &rubydex_facts,
     );
     rollup.raw_findings.extend(std::mem::take(&mut macro_out.findings));
 

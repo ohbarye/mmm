@@ -9,7 +9,7 @@
 No arbitrary health scores. No opaque letter grades. No syntax-linter duplication.
 `mmm` focuses on **14 high-signal rules** across three layers — **Micro**, **Meso**, and **Macro** — organized along the **State > Coupling > Complexity > Code** priority hierarchy and grounded by default in established software engineering metrics, graph algorithms, and exact statistics (with original detectors adopted only when empirically validated on real codebases), paired with a test-backed **Retention Gate** (`mmm verify`).
 
-- **Ruby / Rails (deepest support today)**: 2-pass official **Ruby Prism** (`ruby-prism`) + [`cccc-rb`](https://github.com/moznion/cccc) (`cccc-core`) engine for 100% `cccc`-identical Cognitive & Cyclomatic complexity, Ruby 4.0 syntax fidelity, and **Rails Zeitwerk constant-reference dependency graphs**.
+- **Ruby / Rails (deepest support today)**: 2-pass official **Ruby Prism** (`ruby-prism`) + **Rubydex** (`rubydex`) + [`cccc-rb`](https://github.com/moznion/cccc) (`cccc-core`) engine for 100% `cccc`-identical Cognitive & Cyclomatic complexity, Ruby 4.0 syntax fidelity, and **lexically-resolved cross-file constant & inheritance dependency graphs**.
 - **TypeScript / TSX / JavaScript / Python / Rust (basic support today, expandable)**: Tree-sitter UAST support for complexity, branching, AST stubs, clones, and relative-import dependency graphs — designed so deeper language-specific engines (e.g. `cccc-*` parity and module alias resolution) can be added over time.
 
 ---
@@ -80,7 +80,7 @@ By default, every metric and detector in `mmm` maps directly to an established m
 `mmm` is validated on multi-thousand-file production Rails monoliths (~1s end-to-end):
 
 - **2-Pass Prism + `cccc-rb` Engine**: exact Ruby 4.0 syntax parsing via `ruby-prism` with 100% `cccc` complexity parity (flat chained `rescue` siblings, block/lambda scoping, compound `@ivar` assignment nodes).
-- **Rails Zeitwerk Dependency Graph**: resolves `Module.nesting` constant references, `require`/`require_relative`, `include`/`extend`/`prepend`, and class inheritance statically without booting Rails.
+- **Rubydex Cross-File Dependency & Inheritance Graph**: resolves lexical & ancestor constant references (including value constants like `Controller::SCOPE`), `include`/`extend`/`prepend`, and class inheritance statically without booting Rails, while filtering pure `class`/`module` namespace shells and preserving explicit `require`/`require_relative`.
 - **Condensed Architectural Package View**: collapses thousands of file edges into architectural packages (`app/models`, `app/forms`, `app/jobs`, `packs/*`, or `--boundary` globs), reporting Martin $(C_a, C_e, I)$ and package-level Tarjan SCCs sorted by ascending edge count — immediately surfacing single-edge layer leaks with concrete `sample_edges` (`app/models/foo.rb -> app/forms/bar.rb`).
 - **Rails Signal-to-Noise Safeguards**:
   - Idiomatic abstract bases (`base.rb`, concerns, and cross-file inherited bases) are allowed to `raise NotImplementedError`.
@@ -158,7 +158,7 @@ mise use github:ohbarye/mmm
 
 ### From source via Cargo
 
-Requires a Rust toolchain (2024 edition), a C99 compiler, and `libclang` (for `ruby-prism`).
+Requires a Rust toolchain (`>= 1.99.1`, 2024 edition), a C99 compiler, and `libclang` (for `ruby-prism`).
 
 ```bash
 # Install latest main from GitHub

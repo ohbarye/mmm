@@ -2450,8 +2450,165 @@ end
     }
 }
 
+#[test]
+fn rubydex_resolves_value_constants_lexical_scoping_and_excludes_namespace_shells() {
+    let dir = TempDir::new().unwrap();
+    let root = dir.path();
 
+    // 1. Cross-layer cycle via VALUE constant (`TokensController::SCOPE`) — missed by Zeitwerk heuristics,
+    //    caught accurately by Rubydex constant resolution.
+    fs::create_dir_all(root.join("app/controllers/api")).unwrap();
+    fs::create_dir_all(root.join("app/serializers/api")).unwrap();
+    fs::write(
+        root.join("app/controllers/api/tokens_controller.rb"),
+        r#"module Api
+  class TokensController
+    SCOPE = "read:tokens"
 
+    def create
+      Api::TokenSerializer.new.render
+    end
+  end
+end
+"#,
+    )
+    .unwrap();
+    fs::write(
+        root.join("app/serializers/api/token_serializer.rb"),
+        r#"module Api
+  class TokenSerializer
+    def render
+      { scope: Api::TokensController::SCOPE }
+    end
+  end
+end
+"#,
+    )
+    .unwrap();
 
+    // 2. Lexical scoping disambiguation: `module Ledger; class Entry < Record` MUST resolve to
+    //    `Ledger::Record`, NOT top-level `::Record`, so `app/models/record.rb` does NOT form a false cycle!
+    fs::create_dir_all(root.join("app/models/ledger")).unwrap();
+    fs::write(
+        root.join("app/models/record.rb"),
+        r#"class Record
+  def entry_class
+    Ledger::Entry
+  end
+end
+"#,
+    )
+    .unwrap();
+    fs::write(
+        root.join("app/models/ledger/record.rb"),
+        r#"module Ledger
+  class Record
+    def execute
+      raise NotImplementedError
+    end
+  end
+end
+"#,
+    )
+    .unwrap();
+    fs::write(
+        root.join("app/models/ledger/entry.rb"),
+        r#"module Ledger
+  class Entry < Record
+    def execute
+      42
+    end
+  end
+end
+"#,
+    )
+    .unwrap();
 
+    // 3. Pure class namespace shell exclusion: `class Report; class Monthly; ...; end; end`
+    //    must NOT make `report/monthly.rb` a dependency target of references to `Report`.
+    fs::create_dir_all(root.join("app/models/report")).unwrap();
+    fs::create_dir_all(root.join("app/services")).unwrap();
+    fs::write(
+        root.join("app/models/report.rb"),
+        r#"class Report
+  def title
+    "summary"
+  end
+end
+"#,
+    )
+    .unwrap();
+    fs::write(
+        root.join("app/models/report/monthly.rb"),
+        r#"class Report
+  class Monthly
+    def export
+      ReportExporter.run
+    end
+  end
+end
+"#,
+    )
+    .unwrap();
+    fs::write(
+        root.join("app/services/report_exporter.rb"),
+        r#"class ReportExporter
+  def self.run
+    Report.new.title
+  end
+end
+"#,
+    )
+    .unwrap();
+
+    let out = run_mmm(&[
+        "check",
+        root.to_str().unwrap(),
+        "--no-git",
+        "--lang",
+        "ruby",
+        "--limit",
+        "100",
+    ]);
+    assert!(out.status.success());
+    let v: serde_json::Value = serde_json::from_slice(&out.stdout).unwrap();
+    let findings = v["findings"].as_array().unwrap();
+
+    let cycles: Vec<&serde_json::Value> = findings
+        .iter()
+        .filter(|f| f["rule_id"] == "dependency-cycle")
+        .collect();
+
+    // Must detect ONLY the real cross-layer controller <-> serializer cycle via ::SCOPE
+    assert_eq!(
+        cycles.len(),
+        1,
+        "expected exactly 1 real cycle (tokens_controller <-> token_serializer), got: {cycles:#?}"
+    );
+    let members: Vec<&str> = cycles[0]["metrics"]["cycle_members"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .map(|m| m.as_str().unwrap())
+        .collect();
+    assert_eq!(
+        members,
+        vec![
+            "app/controllers/api/tokens_controller.rb",
+            "app/serializers/api/token_serializer.rb"
+        ]
+    );
+    assert_eq!(cycles[0]["metrics"]["cross_layer"], true);
+
+    // Must NOT flag `Ledger::Record#execute` (`raise NotImplementedError`) as ai-slop-stub because
+    // Rubydex resolved `Ledger::Entry < Record` to `app/models/ledger/record.rb`.
+    let stubs: Vec<&serde_json::Value> = findings
+        .iter()
+        .filter(|f| f["rule_id"] == "ai-slop-stub")
+        .collect();
+    assert!(
+        stubs.is_empty(),
+        "expected abstract inherited Ledger::Record#execute to be exempt from ai-slop-stub, got: {stubs:#?}"
+    );
+}
 

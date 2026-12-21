@@ -2,9 +2,10 @@
 name = "mmm-cli"
 version = "0.3.0"
 edition = "2024"
+rust-version = "1.99.1"
 license = "MIT"
 repository = "https://github.com/ohbarye/mmm"
-description = "Micro · Meso · Macro — Agent-First code quality & Modular Mirage analyzer CLI (Ruby Prism + cccc-rb + Tree-sitter)"
+description = "Micro · Meso · Macro — Agent-First code quality & Modular Mirage analyzer CLI (Ruby Prism + Rubydex + cccc-rb + Tree-sitter)"
 
 [lib]
 name = "mmm"
@@ -22,6 +23,7 @@ globset = "0.4"
 ignore = "0.4"
 rayon = "1.12"
 ruby-prism = "2.0"
+rubydex = "0.4.4"
 serde = { version = "1.0", features = ["derive"] }
 serde_json = "1.0"
 toml = "0.8"

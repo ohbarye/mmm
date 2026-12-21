@@ -5,6 +5,7 @@ use crate::model::{
     Axis, Finding, Layer, Location, PackageCycleSummary, PackageEdgeSummary, PackageMetrics,
     Severity,
 };
+use crate::rubydex_adapter::RubydexWorkspaceFacts;
 use crate::uast::SourceLang;
 use globset::{Glob, GlobMatcher};
 use serde_json::json;
@@ -44,7 +45,10 @@ impl InheritanceIndex {
     }
 }
 
-pub fn build_inheritance_index(files: &[CachedFileAnalysis]) -> InheritanceIndex {
+pub fn build_inheritance_index(
+    files: &[CachedFileAnalysis],
+    rubydex: &RubydexWorkspaceFacts,
+) -> InheritanceIndex {
     let all_paths: HashSet<String> = files.iter().map(|f| f.rel_path.clone()).collect();
     let stem_index = build_stem_index(files);
 
@@ -53,27 +57,53 @@ pub fn build_inheritance_index(files: &[CachedFileAnalysis]) -> InheritanceIndex
     let mut mixins_used_by_file: HashMap<String, HashSet<String>> = HashMap::new();
 
     for f in files {
+        if f.lang == SourceLang::Ruby {
+            continue;
+        }
         for spec in &f.superclass_imports {
             if let Some(target) = resolve_import(f.lang, &f.rel_path, spec, &all_paths, &stem_index)
-                && target != f.rel_path {
-                    subclasses_of_file
-                        .entry(target)
-                        .or_default()
-                        .insert(f.rel_path.clone());
-                }
+                && target != f.rel_path
+            {
+                subclasses_of_file
+                    .entry(target)
+                    .or_default()
+                    .insert(f.rel_path.clone());
+            }
         }
         for spec in &f.mixin_imports {
             if let Some(target) = resolve_import(f.lang, &f.rel_path, spec, &all_paths, &stem_index)
-                && target != f.rel_path {
-                    mixin_consumers_of_file
-                        .entry(target.clone())
-                        .or_default()
-                        .insert(f.rel_path.clone());
-                    mixins_used_by_file
-                        .entry(f.rel_path.clone())
-                        .or_default()
-                        .insert(target);
-                }
+                && target != f.rel_path
+            {
+                mixin_consumers_of_file
+                    .entry(target.clone())
+                    .or_default()
+                    .insert(f.rel_path.clone());
+                mixins_used_by_file
+                    .entry(f.rel_path.clone())
+                    .or_default()
+                    .insert(target);
+            }
+        }
+    }
+
+    for (child, parent) in &rubydex.superclass_edges {
+        if child != parent && all_paths.contains(child) && all_paths.contains(parent) {
+            subclasses_of_file
+                .entry(parent.clone())
+                .or_default()
+                .insert(child.clone());
+        }
+    }
+    for (consumer, mixin) in &rubydex.mixin_edges {
+        if consumer != mixin && all_paths.contains(consumer) && all_paths.contains(mixin) {
+            mixin_consumers_of_file
+                .entry(mixin.clone())
+                .or_default()
+                .insert(consumer.clone());
+            mixins_used_by_file
+                .entry(consumer.clone())
+                .or_default()
+                .insert(mixin.clone());
         }
     }
 
@@ -113,6 +143,7 @@ pub fn analyze_macro(
     isolated_boundaries: &[String],
     git_signals: Option<&GitHistorySignals>,
     inheritance: &InheritanceIndex,
+    rubydex: &RubydexWorkspaceFacts,
 ) -> MacroAnalysisOutput {
     let mut findings = Vec::new();
     let mut seq = 0usize;
@@ -126,7 +157,7 @@ pub fn analyze_macro(
     detect_cross_file_clones(files, thresholds, &boundary_matchers, &mut seq, &mut findings);
 
     // 2. Module Dependency Graph: Unstable Dependency, Dependency Cycles, Scattered Micro-Fragments
-    let graph = build_dependency_graph(files);
+    let graph = build_dependency_graph(files, rubydex);
     let internal_edges: usize = graph.outgoing.values().map(BTreeSet::len).sum();
     let (max_fan_out, p90_fan_out) = compute_fan_out_stats(files, &graph);
     detect_dependency_smells(files, &graph, inheritance, &mut seq, &mut findings);
@@ -539,7 +570,10 @@ struct DepGraph {
     edge_line: HashMap<(String, String), usize>,
 }
 
-fn build_dependency_graph(files: &[CachedFileAnalysis]) -> DepGraph {
+fn build_dependency_graph(
+    files: &[CachedFileAnalysis],
+    rubydex: &RubydexWorkspaceFacts,
+) -> DepGraph {
     let all_paths: HashSet<String> = files.iter().map(|f| f.rel_path.clone()).collect();
     let stem_index = build_stem_index(files);
 
@@ -554,12 +588,39 @@ fn build_dependency_graph(files: &[CachedFileAnalysis]) -> DepGraph {
 
     for f in files {
         for imp in &f.imports {
-            if let Some(target) = resolve_import(f.lang, &f.rel_path, &imp.raw_specifier, &all_paths, &stem_index)
-                && target != f.rel_path {
-                    outgoing.entry(f.rel_path.clone()).or_default().insert(target.clone());
-                    incoming.entry(target.clone()).or_default().insert(f.rel_path.clone());
-                    edge_line.entry((f.rel_path.clone(), target)).or_insert(imp.line);
-                }
+            // For Ruby, Rubydex resolves all constant references with exact lexical & ancestor
+            // scoping; keep only explicit `require` / `require_relative` imports here.
+            if f.lang == SourceLang::Ruby && imp.raw_specifier.starts_with("zeitwerk:") {
+                continue;
+            }
+            if let Some(target) =
+                resolve_import(f.lang, &f.rel_path, &imp.raw_specifier, &all_paths, &stem_index)
+                && target != f.rel_path
+            {
+                outgoing
+                    .entry(f.rel_path.clone())
+                    .or_default()
+                    .insert(target.clone());
+                incoming
+                    .entry(target.clone())
+                    .or_default()
+                    .insert(f.rel_path.clone());
+                edge_line
+                    .entry((f.rel_path.clone(), target))
+                    .and_modify(|l| *l = (*l).min(imp.line))
+                    .or_insert(imp.line);
+            }
+        }
+    }
+
+    for (src, dst, line) in &rubydex.edges {
+        if src != dst && all_paths.contains(src) && all_paths.contains(dst) {
+            outgoing.entry(src.clone()).or_default().insert(dst.clone());
+            incoming.entry(dst.clone()).or_default().insert(src.clone());
+            edge_line
+                .entry((src.clone(), dst.clone()))
+                .and_modify(|l| *l = (*l).min(*line))
+                .or_insert(*line);
         }
     }
 

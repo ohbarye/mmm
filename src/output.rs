@@ -754,7 +754,7 @@ pub fn generate_schema_json() -> serde_json::Value {
         "version": TOOL_VERSION,
         "design_principles": [
             "Default to grounded SE & mathematical metrics (McCabe Cyclomatic V(G), Campbell/Sonar Cognitive Complexity, Tarjan SCC file & condensed package cycle detection, Robert C. Martin Ca/Ce/I SDP metrics, exact Prefix-Filtered Jaccard AST similarity, Ruby Prism/Ractor static state & post-construction mutation analysis, non-merge rename-tracked Git Jaccard+Lift co-change & Churn x Complexity hotspots, exact counts and order-statistic distributions) plus empirically proven domain rules — never arbitrary synthetic scores or grades",
-            "Currently deepest on Ruby/Rails (official Ruby Prism + cccc-rb + Rails Zeitwerk constant-reference graph + static state observation), with basic Tree-sitter support for TypeScript/TSX, JavaScript, Python, and Rust and room for deeper multi-language engines in the future",
+            "Currently deepest on Ruby/Rails (official Ruby Prism + Rubydex static constant/inheritance resolver + cccc-rb + static state observation), with basic Tree-sitter support for TypeScript/TSX, JavaScript, Python, and Rust and room for deeper multi-language engines in the future",
             "JSON-by-default (ANSI-free structured output; --compact, --human, --format simple|jsonl|sarif)",
             "Context-window protection (--limit 20, --offset pagination, -C source context)",
             "HATEOAS next_actions with typed params on every response",
@@ -808,7 +808,7 @@ Findings from `mmm check` are ordered by axis priority (`Correctness > State > C
   - Running `mmm verify` without a saved `.mmm/baseline.json` checks tests and syntax only (`decision_rule: "test_and_syntax_only"`).
 
 ## Supported Languages
-- **Deepest support today**: `ruby` (`rb`) — official Ruby Prism + `cccc-rb` + Rails Zeitwerk dependency graph + static in-memory state observation.
+- **Deepest support today**: `ruby` (`rb`) — official Ruby Prism + Rubydex static constant/inheritance graph + `cccc-rb` + static in-memory state observation.
 - **Basic support today (Tree-sitter, expandable)**: `typescript` (`ts`), `tsx`, `javascript` (`js`/`es`), `python` (`py`), `rust` (`rs`).
 
 ## Standard Autonomous Improvement Loop

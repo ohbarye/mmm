@@ -5,4 +5,5 @@ pub mod git;
 pub mod model;
 pub mod output;
 pub mod ruby_prism_adapter;
+pub mod rubydex_adapter;
 pub mod uast;
